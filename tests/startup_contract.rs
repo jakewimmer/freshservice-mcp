@@ -156,8 +156,7 @@ async fn valid_startup_serves_and_exits_cleanly_on_eof() {
     let mut process = StdioProcess::spawn(&args, &valid_env());
     process.initialize().await;
 
-    // R2 registry: the tickets selection advertises exactly its three read
-    // tools with read-only annotations.
+    // R3 registry: the tickets selection advertises exactly its ten tools.
     process
         .send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
         .await;
@@ -172,15 +171,35 @@ async fn valid_startup_serves_and_exits_cleanly_on_eof() {
         vec![
             "ticket_read",
             "ticket_task_read",
-            "ticket_attachment_download"
+            "ticket_attachment_download",
+            "ticket_write",
+            "ticket_delete",
+            "ticket_note",
+            "ticket_note_delete",
+            "ticket_reply",
+            "ticket_task_write",
+            "ticket_task_delete",
         ],
-        "the startup selection advertises exactly its read tools: {listing}"
+        "the startup selection advertises exactly its tools: {listing}"
     );
     for tool in tools {
         assert!(tool["inputSchema"].is_object(), "{tool}");
         let read_only = tool["annotations"]["readOnlyHint"].as_bool().expect("hint");
-        if tool["name"] == json!("ticket_attachment_download") {
-            assert!(!read_only, "disk output must not claim read-only: {tool}");
+        let mutating = [
+            "ticket_attachment_download",
+            "ticket_write",
+            "ticket_delete",
+            "ticket_note",
+            "ticket_note_delete",
+            "ticket_reply",
+            "ticket_task_write",
+            "ticket_task_delete",
+        ];
+        if mutating.contains(&tool["name"].as_str().unwrap_or_default()) {
+            assert!(
+                !read_only,
+                "mutation tools must not claim read-only: {tool}"
+            );
         } else {
             assert_eq!(
                 tool["annotations"]["readOnlyHint"],

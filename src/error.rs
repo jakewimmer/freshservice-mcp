@@ -47,7 +47,7 @@ impl std::fmt::Display for BodyKind {
 }
 
 /// One upstream field-level validation failure, sanitized and bounded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct FieldError {
     pub field: String,
     pub message: String,

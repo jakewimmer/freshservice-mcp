@@ -172,6 +172,58 @@ impl TenantClient {
         Err(rejection_error(api.status, api.value))
     }
 
+    /// Send one multipart form request (notes and replies with attachments).
+    ///
+    /// The same deadline, connection bound, and body limits as JSON writes
+    /// apply; field values are plain text and file parts carry caller-supplied
+    /// names that were sanitized upstream.
+    pub async fn send_multipart(
+        &self,
+        segments: &[&str],
+        query: &[(String, String)],
+        form: reqwest::multipart::Form,
+    ) -> Result<ApiResponse, Error> {
+        let url = self.build_url(segments, query)?;
+        let _permit = self
+            .transfers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::ClientInit)?;
+        let deadline = self.deadline;
+        let future = async {
+            let request = self
+                .http
+                .request(Method::POST, url)
+                .header(AUTHORIZATION, &self.auth_header)
+                .header(ACCEPT, "application/json")
+                .multipart(form);
+            let response = request.send().await.map_err(|_| Error::Connect)?;
+            let rate_limit = rate_limit_from(response.headers());
+            let status = response.status().as_u16();
+            match status {
+                401 => Err(Error::Unauthorized),
+                403 => Err(Error::Forbidden),
+                429 => Err(Error::RateLimited { info: rate_limit }),
+                300..=399 => Err(Error::UnexpectedRedirect { status }),
+                _ => self.finish(response).await,
+            }
+        };
+        tokio::time::timeout(deadline, future)
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+
+    /// Send one bounded JSON DELETE (write/delete path).
+    pub async fn delete_json(
+        &self,
+        segments: &[&str],
+        query: &[(String, String)],
+    ) -> Result<ApiResponse, Error> {
+        self.send_json(reqwest::Method::DELETE, segments, query, None)
+            .await
+    }
+
     /// Perform one bounded JSON write (POST/PUT/PATCH) or DELETE.
     ///
     /// Definitive item-level rejections (4xx) return as `ApiResponse` data so

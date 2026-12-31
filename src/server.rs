@@ -201,10 +201,14 @@ pub(crate) async fn dispatch_tool(
         "ticket_read" | "ticket_task_read" | "ticket_attachment_download" => {
             tools::tickets::run(ctx, name, args).await
         }
+        "ticket_write" | "ticket_delete" | "ticket_note" | "ticket_note_delete"
+        | "ticket_reply" | "ticket_task_write" | "ticket_task_delete" => {
+            tools::tickets_write::run(ctx, name, args).await
+        }
         "requester_read" | "agent_read" | "group_read" => tools::people::run(ctx, name, args).await,
         "organization_read" => tools::organization::run(ctx, name, args).await,
-        "catalog_read" => tools::catalog::run(ctx, name, args).await,
-        "api_read" => tools::direct::run(ctx, name, args).await,
+        "catalog_read" | "catalog_order" => tools::catalog::run(ctx, name, args).await,
+        "api_read" | "api_write" | "api_delete" => tools::direct::run(ctx, name, args).await,
         _ => Err(Error::InvalidParameter {
             name: "tool",
             reason: format!("unknown tool {name:?}"),

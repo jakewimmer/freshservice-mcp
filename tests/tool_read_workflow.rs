@@ -112,7 +112,7 @@ fn args(value: Value) -> Value {
 }
 
 #[tokio::test]
-async fn read_only_inventory_lists_exactly_the_nine_r2_tools() {
+async fn full_inventory_lists_exactly_the_nineteen_r3_tools() {
     let config = harness_config();
     let base: reqwest::Url = "http://127.0.0.1:1/api/v2".parse().unwrap();
     let harness = spawn(config, base).await;
@@ -123,14 +123,24 @@ async fn read_only_inventory_lists_exactly_the_nine_r2_tools() {
             "ticket_read",
             "ticket_task_read",
             "ticket_attachment_download",
+            "ticket_write",
+            "ticket_delete",
+            "ticket_note",
+            "ticket_note_delete",
+            "ticket_reply",
+            "ticket_task_write",
+            "ticket_task_delete",
             "requester_read",
             "agent_read",
             "group_read",
             "organization_read",
             "catalog_read",
+            "catalog_order",
             "api_read",
+            "api_write",
+            "api_delete",
         ],
-        "canonical R2 read inventory: {names:?}"
+        "canonical R3 inventory: {names:?}"
     );
     harness.shutdown().await;
 }
