@@ -637,3 +637,30 @@ async fn api_read_strips_signed_links_from_native_json() {
     );
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn disabled_tool_call_is_observed_against_an_empty_tenant_journal() {
+    // A tickets-only selection: api_read is known but disabled. The call
+    // reaches the real server and is rejected with the not-enabled error
+    // while the tenant journal stays empty — zero dispatch, observed at the
+    // wire.
+    let config = Config::from_sources(
+        Some(SYNTHETIC_DOMAIN),
+        Some("synthetic-key"),
+        Some("tickets"),
+        None,
+        None,
+        None,
+    )
+    .expect("tickets-only config");
+    let server = MockServer::start().await;
+    let base: reqwest::Url = format!("{}/api/v2", server.uri()).parse().unwrap();
+    let harness = spawn(config, base).await;
+    let outcome = harness
+        .call("api_read", args(json!({"path": "tickets"})))
+        .await;
+    let error = outcome.expect_err("a disabled tool must be rejected");
+    assert!(error.contains("not enabled"), "{error}");
+    assert_request_journal(&server, &[]).await;
+    harness.shutdown().await;
+}

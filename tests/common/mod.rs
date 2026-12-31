@@ -183,9 +183,13 @@ pub async fn wait_with_timeout(child: &mut Child, label: &str) -> std::process::
 
 /// Assert the COMPLETE request journal of a wiremock server: exactly the
 /// expected (method, path) requests, in order, and nothing else. This is the
-/// harness boundary that detects unexpected dispatch.
+/// harness boundary that detects unexpected dispatch. Recording failure is a
+/// hard error so a zero-request assertion can never pass vacuously.
 pub async fn assert_request_journal(server: &MockServer, expected: &[(&str, &str)]) {
-    let received = server.received_requests().await.unwrap_or_default();
+    let received = server
+        .received_requests()
+        .await
+        .expect("wiremock request recording must be available");
     assert_eq!(
         received.len(),
         expected.len(),
@@ -419,10 +423,20 @@ pub struct TlsRequest {
     pub authorization_present: bool,
 }
 
-/// A controlled TLS peer presenting the given certificate.
+/// A controlled TLS peer presenting the given certificate. The peer accepts
+/// multiple connections (up to a bounded number) and records every request it
+/// observes, so tests can prove both positive fetches and the ABSENCE of
+/// fetches.
 pub struct TlsPeer {
     pub addr: std::net::SocketAddr,
-    pub recorded: Arc<Mutex<Option<TlsRequest>>>,
+    recorded: Arc<Mutex<Vec<TlsRequest>>>,
+}
+
+impl TlsPeer {
+    /// Every request the peer has observed so far.
+    pub fn requests(&self) -> Vec<TlsRequest> {
+        self.recorded.lock().expect("record lock").clone()
+    }
 }
 
 /// Generate a certificate chain: a self-signed CA plus a leaf for `hostname`.
@@ -493,7 +507,7 @@ pub async fn spawn_tls_peer(
         .with_single_cert(certs, key)
         .expect("server config");
     let acceptor = TlsAcceptor::from(Arc::new(config));
-    let recorded = Arc::new(Mutex::new(None));
+    let recorded = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::clone(&recorded);
     let handle = tokio::spawn(async move {
         let result = listener.accept().await;
@@ -533,7 +547,7 @@ pub async fn spawn_tls_peer(
             .to_owned();
         let authorization_present =
             lines.any(|line| line.to_ascii_lowercase().starts_with("authorization:"));
-        *shared.lock().expect("record lock") = Some(TlsRequest {
+        shared.lock().expect("record lock").push(TlsRequest {
             path,
             authorization_present,
         });
@@ -544,4 +558,18 @@ pub async fn spawn_tls_peer(
         tokio::time::sleep(Duration::from_millis(300)).await;
     });
     (TlsPeer { addr, recorded }, handle)
+}
+
+/// Generate a fresh self-signed CA usable for paired leaf-signing tests.
+/// Returns (CA DER, CA params, CA key).
+pub fn generate_ca() -> (TlsCertificateDer<'static>, RcgenParams, rcgen::KeyPair) {
+    let ca_key = rcgen::KeyPair::generate().expect("ca key");
+    let mut ca_params = RcgenParams::new(vec!["s3.amazonaws.com".to_owned()]).expect("ca params");
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+    (
+        TlsCertificateDer::from(ca_cert.der().to_vec()),
+        ca_params,
+        ca_key,
+    )
 }

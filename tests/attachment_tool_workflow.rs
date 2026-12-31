@@ -116,10 +116,9 @@ async fn ticket_file_uses_the_documented_tenant_route_then_exchange() {
         ],
     )
     .await;
-    let seen = peer.recorded.lock().expect("peer lock").clone();
     assert!(
-        seen.is_none(),
-        "no storage request for a direct 200: {seen:?}"
+        peer.requests().is_empty(),
+        "no storage request for a direct 200"
     );
     harness.shutdown().await;
 }
@@ -174,12 +173,9 @@ async fn tenant_redirect_is_validated_then_fetched_without_credentials() {
 
     // The storage request carried no tenant credentials and hit the exact
     // validated object path.
-    let recorded: common::TlsRequest = peer
-        .recorded
-        .lock()
-        .expect("peer lock")
-        .clone()
-        .expect("the peer must have seen the redirected fetch");
+    let requests = peer.requests();
+    assert_eq!(requests.len(), 1, "exactly one storage fetch");
+    let recorded = requests[0].clone();
     assert_eq!(
         recorded.path,
         "/cdn.freshgenie.com/data/helpdesk/attachments/production/88/original/report.pdf?X-Amz-Signature=abc"
@@ -241,7 +237,7 @@ async fn tenant_redirect_to_a_disallowed_destination_fetches_nothing() {
     assert!(error.contains("not allowed"), "{error}");
     // Zero bytes were fetched from anywhere.
     assert!(
-        peer.recorded.lock().expect("peer lock").is_none(),
+        peer.requests().is_empty(),
         "the storage peer must receive nothing for a disallowed target"
     );
     assert_request_journal(
@@ -301,15 +297,9 @@ async fn conversation_file_uses_verified_metadata_url_and_enforces_parentage() {
     let written =
         std::fs::read(output["file"]["path"].as_str().expect("path")).expect("published bytes");
     assert_eq!(written, body);
-    assert!(
-        !peer
-            .recorded
-            .lock()
-            .expect("peer lock")
-            .clone()
-            .expect("seen")
-            .authorization_present
-    );
+    let requests = peer.requests();
+    assert_eq!(requests.len(), 1, "exactly one storage fetch");
+    assert!(!requests[0].authorization_present);
 
     // Wrong conversation: the attachment ID exists on a DIFFERENT
     // conversation of the same ticket — must be refused with no byte fetch.
@@ -445,6 +435,101 @@ async fn inline_mode_round_trips_small_files_and_refuses_oversized() {
             // The oversized inline attempt resolves metadata, refuses on the
             // verified size before any byte fetch, and never re-fetches.
             ("GET", "/api/v2/tickets/16"),
+        ],
+    )
+    .await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn conversation_parentage_resolves_across_pages_and_mismatches_fetch_nothing() {
+    let server = MockServer::start().await;
+    let body: &[u8] = b"page two attachment";
+    // Page 1 is a FULL page (100 conversations, none matching), so the
+    // parentage walk must continue to page 2 to find the target.
+    let page_one: Vec<Value> = (0..100)
+        .map(|i| json!({"id": 1000 + i, "private": true, "body_text": "filler"}))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/api/v2/tickets/20/conversations"))
+        .and(query_param("page", "1"))
+        .and(query_param("per_page", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "conversations": page_one
+        })))
+        .expect(3)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/tickets/20/conversations"))
+        .and(query_param("page", "2"))
+        .and(query_param("per_page", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "conversations": [
+                {"id": 5, "private": true, "body_text": "target",
+                 "attachments": [
+                    {"id": 66, "name": "page-two.txt", "size": body.len(),
+                     "content_type": "text/plain",
+                     "attachment_url": format!("{STORAGE_PREFIX}66/original/page-two.txt")}
+                 ]}
+            ]
+        })))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let (ca_der, leaf_key, leaf_cert) = generate_chain("s3.amazonaws.com");
+    let script = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    let mut script = script;
+    script.extend_from_slice(body);
+    let (peer, _peer_task) = spawn_tls_peer(&ca_der, leaf_key, leaf_cert, script).await;
+    let base: reqwest::Url = format!("{}/api/v2", server.uri()).parse().unwrap();
+    let harness =
+        common::spawn_tool_harness(&config(), base, Some((peer.addr, ca_der.as_ref().to_vec())))
+            .await;
+
+    // Happy path across pages.
+    let output = download(
+        &harness,
+        json!({"ticket_id": 20, "attachment_id": 66, "conversation_id": 5}),
+    )
+    .await
+    .expect("page-two download succeeds");
+    let written = std::fs::read(output["file"]["path"].as_str().expect("path")).expect("bytes");
+    assert_eq!(written, body);
+
+    // Both mismatches resolve parentage (two more conversation page pairs)
+    // and must not fetch any bytes from storage.
+    let fetches_before = peer.requests().len();
+    for arguments in [
+        json!({"ticket_id": 20, "attachment_id": 66, "conversation_id": 6}),
+        json!({"ticket_id": 20, "attachment_id": 67, "conversation_id": 5}),
+    ] {
+        let outcome = download(&harness, arguments).await;
+        let error = outcome.expect_err("mismatch must be refused");
+        assert!(error.contains("404"), "{error}");
+    }
+    assert_eq!(
+        peer.requests().len(),
+        fetches_before,
+        "mismatched parentage must never fetch bytes from storage"
+    );
+
+    // Metadata journal: page 1 + page 2 for the happy path, then page 1 +
+    // page 2 for each mismatch walk.
+    assert_request_journal(
+        &server,
+        &[
+            ("GET", "/api/v2/tickets/20/conversations"),
+            ("GET", "/api/v2/tickets/20/conversations"),
+            ("GET", "/api/v2/tickets/20/conversations"),
+            ("GET", "/api/v2/tickets/20/conversations"),
+            ("GET", "/api/v2/tickets/20/conversations"),
+            ("GET", "/api/v2/tickets/20/conversations"),
         ],
     )
     .await;

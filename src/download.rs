@@ -98,27 +98,73 @@ pub fn validate_storage_url(raw: &str) -> Result<ValidatedStorageUrl, Error> {
 
 /// Reject raw dot-segment syntax on the raw URL string before any parsing.
 ///
-/// The URL parser collapses `/../`, `/./`, and their percent-encoded
-/// equivalents during normalization, so a post-parse check can never see
-/// them. This check runs on the raw input, case-insensitively, and covers
-/// raw and encoded dot segments in any position.
+/// Reject dot-segment traversal on the RAW url string before any parsing.
+///
+/// The URL parser collapses `/../`, `/./`, and mixed encoded variants such as
+/// `/.%2e/` during normalization, so a post-parse check can never see them.
+/// This check extracts the raw path after the authority, percent-decodes it
+/// exactly once, and refuses any empty, dot, or double-dot segment, any
+/// remaining percent sign (double encoding), and any backslash. The exact
+/// host and prefix are then re-verified post-parse.
 fn reject_raw_dot_segments(raw: &str) -> Result<(), Error> {
-    let lowered = raw.to_ascii_lowercase();
-    let forbidden = [
-        "/../", "/./", "../", "/..", "%2e%2e", "%2e/", "/%2e", "..%2f", "%2f..", "..\\", ".\\",
-        "%5c", "%2f%2e",
-    ];
-    for pattern in forbidden {
-        if lowered.contains(pattern) {
-            return Err(Error::DestinationNotAllowed {
-                reason: "the URL must not contain dot segments (raw or encoded)".to_owned(),
-            });
-        }
-    }
     if raw.contains('\\') {
         return Err(Error::DestinationNotAllowed {
             reason: "the URL must not contain backslashes".to_owned(),
         });
+    }
+    let path = match raw.split_once("://") {
+        Some((_, rest)) => match rest.split_once('/') {
+            Some((_, path)) => path,
+            // No path at all: the post-parse prefix check rejects it.
+            None => return Ok(()),
+        },
+        None => {
+            return Err(Error::DestinationNotAllowed {
+                reason: "the URL must be an absolute https URL".to_owned(),
+            });
+        }
+    };
+    // Percent-decode the raw path exactly once, failing closed on malformed
+    // escapes.
+    let bytes = path.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit()
+            {
+                return Err(Error::DestinationNotAllowed {
+                    reason: "the URL contains a malformed percent escape".to_owned(),
+                });
+            }
+            let high = hex_value(bytes[index + 1]);
+            let low = hex_value(bytes[index + 2]);
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let decoded = String::from_utf8(decoded).map_err(|_| Error::DestinationNotAllowed {
+        reason: "the URL path must be valid UTF-8 after decoding".to_owned(),
+    })?;
+    // A remaining percent sign means double encoding: a literal percent in a
+    // real object name arrives as %25, which decodes to '%' — refused.
+    if decoded.contains('%') {
+        return Err(Error::DestinationNotAllowed {
+            reason: "the URL must not contain double-encoded characters".to_owned(),
+        });
+    }
+    for segment in decoded.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(Error::DestinationNotAllowed {
+                reason: "the URL must not contain empty or dot segments (raw or encoded)"
+                    .to_owned(),
+            });
+        }
     }
     Ok(())
 }
@@ -252,8 +298,14 @@ fn is_public_v6(v6: std::net::Ipv6Addr) -> bool {
     let global_unicast = (segments[0] & 0xe000) == 0x2000;
     let iana_special_2001 = segments[0] == 0x2001 && segments[1] < 0x0200;
     let documentation_2001_db8 = segments[0] == 0x2001 && segments[1] == 0x0db8;
+    // 3fff::/20 documentation (RFC 9637).
+    let documentation_3fff = segments[0] == 0x3fff && (segments[1] & 0xfff0) == 0;
     let sixto4 = segments[0] == 0x2002;
-    global_unicast && !iana_special_2001 && !documentation_2001_db8 && !sixto4
+    global_unicast
+        && !iana_special_2001
+        && !documentation_2001_db8
+        && !documentation_3fff
+        && !sixto4
 }
 
 /// Resolve the storage host and classify the answers. Production path only.
@@ -390,6 +442,15 @@ mod tests {
             "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/1/a%00.png",
             "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/1/a%zz.png",
             "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/1//a.png",
+            // Dot segments in every raw and mixed-case encoded form, including
+            // the in-prefix variants the URL parser normalizes away.
+            "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/a/../b",
+            "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/a/./b",
+            "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/a/.%2e/b",
+            "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/a/.%2E/b",
+            "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/a/%2e%2e/b",
+            "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/a/%2E%2E/b",
+            "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/%2e/b",
             "not a url at all",
         ] {
             let err = rejected(hostile);
@@ -428,6 +489,9 @@ mod tests {
             "2002::1",
             // Reserved space outside 2000::/3.
             "4000::1",
+            // 3fff::/20 documentation (RFC 9637).
+            "3fff::1",
+            "3fff:1::1",
         ] {
             let addr: IpAddr = hostile.parse().unwrap();
             assert!(
