@@ -452,6 +452,7 @@ pub fn batch_receipts(receipts: &[BatchReceipt], total: usize, budget: usize) ->
 async fn run_batch<T, F, Fut>(
     items: &[T],
     continue_on_error: bool,
+    budget: usize,
     mut attempt: F,
 ) -> Result<Vec<BatchReceipt>, Error>
 where
@@ -462,6 +463,38 @@ where
         return Err(Error::InvalidParameter {
             name: "batch",
             reason: format!("batch size must be 1..={MAX_BATCH_ITEMS}"),
+        });
+    }
+    // Preflight: construct and measure a worst-case compact receipt (every
+    // item with a bounded unknown-outcome reason) to verify it fits the
+    // budget before any dispatch. The compact receipt carries only index,
+    // ticket_id, and outcome label — 25 items × ~80 bytes ≈ 2 KB, well
+    // within the 16,384 minimum — but the preflight proves it.
+    let worst_case: Vec<BatchReceipt> = items
+        .iter()
+        .enumerate()
+        .map(|(index, _)| BatchReceipt {
+            index,
+            ticket_id: 0,
+            outcome: BatchOutcome::Unknown {
+                reason: "w".repeat(crate::limits::MAX_SANITIZED_TEXT),
+            },
+        })
+        .collect();
+    let worst_receipt = serde_json::json!({
+        "items": worst_case.iter().map(|r| serde_json::json!({
+            "index": r.index, "ticket_id": r.ticket_id, "outcome": r.outcome.to_value(),
+        })).collect::<Vec<_>>(),
+        "total": items.len(),
+        "completed": items.len(),
+    });
+    let (_, measured) = crate::result_budget::measured_result(&worst_receipt)?;
+    if measured > budget {
+        return Err(Error::InvalidParameter {
+            name: "batch",
+            reason: format!(
+                "the batch receipt ({measured} bytes) cannot fit the response budget ({budget}); reduce the batch size"
+            ),
         });
     }
     let mut receipts = Vec::with_capacity(items.len());
@@ -633,7 +666,8 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
             let receipts = run_batch(
                 &prepared,
                 continue_on_error,
-                |_index, (ticket_id, fields)| {
+                ctx.budget,
+                |_index: usize, (ticket_id, fields): &(u64, Value)| {
                     let ticket_id = *ticket_id;
                     let fields = fields.clone();
                     async move {
@@ -823,7 +857,7 @@ async fn ticket_note(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
     let segments = ["tickets", &params.ticket_id.to_string(), "notes"];
     let ids: Vec<u64> = vec![params.ticket_id; bodies.len()];
     let continue_on_error = params.continue_on_error.unwrap_or(true);
-    let receipts = run_batch(&bodies, continue_on_error, |_index, body| {
+    let receipts = run_batch(&bodies, continue_on_error, ctx.budget, |_index, body| {
         let body = body.clone();
         let attachments = attachments.clone();
         async move {

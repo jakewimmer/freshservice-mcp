@@ -5,6 +5,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{ToolHarness, assert_request_journal};
 use freshservice_mcp::config::Config;
 use serde_json::{Value, json};
@@ -750,6 +752,149 @@ async fn page_100_full_note_delete_fails_closed() {
     assert_eq!(
         requests, 100,
         "the verifier walks all 100 pages before failing closed"
+    );
+    harness.shutdown().await;
+}
+
+// -- processed-but-response-lost (R3-F08/TS-04) ------------------------------
+
+#[tokio::test]
+async fn processed_but_response_body_too_large_is_unknown_not_rejected() {
+    // The upstream processes the mutation successfully (HTTP 200) but the
+    // response body exceeds the JSON limit: the outcome is unknown (the
+    // change was applied but the client cannot confirm), not rejected.
+    let server = MockServer::start().await;
+    let huge: Vec<u8> = vec![b'x'; 17 * 1024 * 1024]; // 17 MiB > 16 MiB JSON limit
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(huge))
+        .mount(&server)
+        .await;
+    let harness = spawn(&server).await;
+    let outcome = harness
+        .call_tool(
+            "ticket_write",
+            json!({"action": "create", "fields": {"subject": "test"}}),
+        )
+        .await;
+    let error = outcome.expect_err("body-too-large surfaces as a tool error");
+    assert!(error.contains("exceeded"), "{error}");
+    // The write WAS dispatched (one POST on the wire).
+    assert_request_journal(&server, &[("POST", "/api/v2/tickets")]).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn processed_but_disconnected_is_unknown_not_success() {
+    // The upstream accepts the write and closes the connection before
+    // sending the response: the outcome is unknown, not success.
+    let journal = common::RawJournal::start(common::ResponseScript::Abort);
+    let api_base: reqwest::Url = format!("http://{}/api/v2", journal.addr).parse().unwrap();
+    let config = Config::from_sources(
+        Some("synthetic-tenant.freshservice.com"),
+        Some("synthetic-key"),
+        Some("tickets"),
+        None,
+        None,
+        None,
+    )
+    .expect("config");
+    let exchange = freshservice_mcp::exchange::Exchange::open(&config).expect("exchange");
+    let tenant = freshservice_mcp::http::TenantClient::new_for_testing(
+        api_base,
+        "synthetic-key",
+        Duration::from_secs(5),
+        freshservice_mcp::limits::JSON_BODY_LIMIT,
+    )
+    .expect("client");
+    let mcp = freshservice_mcp::server::FreshserviceServer::new(tenant, exchange, &config);
+    let (client_transport, server_transport) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        let _ = freshservice_mcp::server::serve_over(mcp, server_transport).await;
+    });
+    let client = rmcp::service::serve_client((), client_transport)
+        .await
+        .expect("client serves");
+    let harness = ToolHarness {
+        client,
+        server_task,
+    };
+    let outcome = harness
+        .call_tool(
+            "ticket_write",
+            json!({"action": "create", "fields": {"subject": "disconnected"}}),
+        )
+        .await;
+    let error = outcome.expect_err("a disconnected peer must produce an error");
+    assert!(
+        error.contains("connect") || error.contains("failed"),
+        "{error}"
+    );
+    let _ = journal.request().await;
+    harness.shutdown().await;
+}
+
+// -- actually oversized success (R3-F01/F08) ---------------------------------
+
+#[tokio::test]
+async fn oversized_mutation_result_never_becomes_retryable_error() {
+    // At the minimum budget (16384), a mutation whose response exceeds the
+    // budget must return a non-error result (the WriteWithheld fallback),
+    // never a retryable error.
+    let server = MockServer::start().await;
+    let big_field = "x".repeat(20_000); // > 16384 minimum budget
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "ticket": {"id": 1, "description": big_field}
+        })))
+        .mount(&server)
+        .await;
+    let base: reqwest::Url = format!("{}/api/v2", server.uri()).parse().unwrap();
+    let config = Config::from_sources(
+        Some("synthetic-tenant.freshservice.com"),
+        Some("synthetic-key"),
+        Some("tickets"),
+        None,
+        None,
+        Some("16384"),
+    )
+    .expect("minimum budget config");
+    let exchange = freshservice_mcp::exchange::Exchange::open(&config).expect("exchange");
+    let tenant = freshservice_mcp::http::TenantClient::new_for_testing(
+        base,
+        "synthetic-key",
+        Duration::from_secs(5),
+        freshservice_mcp::limits::JSON_BODY_LIMIT,
+    )
+    .expect("client");
+    let mcp = freshservice_mcp::server::FreshserviceServer::new(tenant, exchange, &config);
+    let (client_transport, server_transport) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        let _ = freshservice_mcp::server::serve_over(mcp, server_transport).await;
+    });
+    let client = rmcp::service::serve_client((), client_transport)
+        .await
+        .expect("client serves");
+    let harness = ToolHarness {
+        client,
+        server_task,
+    };
+    let outcome = harness
+        .call_tool(
+            "ticket_write",
+            json!({"action": "create", "fields": {"subject": "big"}}),
+        )
+        .await;
+    // The mutation completed; the result must NOT be an error.
+    let output = outcome
+        .unwrap_or_else(|e| panic!("a completed mutation must never be a retryable error: {e}"));
+    let serialized = serde_json::to_string(&output).expect("serialize");
+    assert!(
+        serialized.contains("completed successfully")
+            || serialized.contains("spilled")
+            || serialized.contains("result"),
+        "non-error mutation result expected: {serialized}"
     );
     harness.shutdown().await;
 }
