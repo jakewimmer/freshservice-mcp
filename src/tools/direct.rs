@@ -197,9 +197,13 @@ fn write_segments(path: &str) -> Result<Vec<&str>, Error> {
 /// compacted to status rather than spilled.
 fn write_value(api: crate::http::ApiResponse) -> Result<Value, Error> {
     if api.status < 300 {
-        Ok(api
-            .value
-            .unwrap_or_else(|| serde_json::json!({ "status": api.status })))
+        match api.value {
+            Some(mut value) => {
+                crate::tools::projection::strip_signed_links(&mut value);
+                Ok(value)
+            }
+            None => Ok(serde_json::json!({ "status": api.status })),
+        }
     } else if api.is_item_level_rejection() {
         Err(Error::ValidationFailed {
             status: api.status,

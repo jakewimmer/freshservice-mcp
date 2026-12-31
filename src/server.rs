@@ -103,15 +103,31 @@ impl FreshserviceServer {
             storage_root_der: self.storage_root_der.clone(),
         };
         let outcome = dispatch_tool(&ctx, name, args).await;
+        // Mutation tools (read_only=false) use finalize_write so a completed
+        // write never becomes a retryable failure because of response size;
+        // pure reads use finalize_read with the spill path.
+        let is_mutation = self
+            .all_defs
+            .iter()
+            .find(|def| def.name == name)
+            .map(|def| !def.read_only)
+            .unwrap_or(false);
         let finalized = match outcome {
-            Ok(value) => {
+            Ok(value) => if is_mutation {
+                crate::result_budget::finalize_write(
+                    value,
+                    self.response_budget,
+                    &self.exchange,
+                    "The requested change completed successfully.",
+                )
+            } else {
                 crate::result_budget::finalize_read(value, self.response_budget, &self.exchange)
-                    .map(|finalized| match finalized {
-                        crate::result_budget::Finalized::Fit(result)
-                        | crate::result_budget::Finalized::Spilled(result)
-                        | crate::result_budget::Finalized::WriteWithheld(result) => result,
-                    })
             }
+            .map(|finalized| match finalized {
+                crate::result_budget::Finalized::Fit(result)
+                | crate::result_budget::Finalized::Spilled(result)
+                | crate::result_budget::Finalized::WriteWithheld(result) => result,
+            }),
             Err(error) => Err(error),
         };
         match finalized {

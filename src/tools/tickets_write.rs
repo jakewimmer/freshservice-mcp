@@ -243,6 +243,7 @@ pub struct TicketDeleteParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TicketNoteParams {
     /// Ticket ID.
     pub ticket_id: u64,
@@ -255,6 +256,9 @@ pub struct TicketNoteParams {
     /// Attachments for every note in this call.
     #[serde(default)]
     pub attachments: Vec<AttachmentInput>,
+    /// Batch mode: continue past item-level rejections (default true).
+    #[serde(default)]
+    pub continue_on_error: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -266,6 +270,7 @@ pub struct TicketNoteDeleteParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TicketReplyParams {
     /// Ticket ID.
     pub ticket_id: u64,
@@ -498,6 +503,13 @@ fn finalize_receipts(mut receipts: Vec<BatchReceipt>, ids: &[u64]) -> Vec<BatchR
 fn classify_write(api: ApiResponse) -> BatchOutcome {
     if api.status < 300 {
         BatchOutcome::Success
+    } else if api.status == 408 {
+        // HTTP 408 (request timeout): the upstream may have processed the
+        // mutation before timing out; the outcome is uncertain.
+        BatchOutcome::Unknown {
+            reason: "upstream returned HTTP 408; the change may or may not have been applied"
+                .to_owned(),
+        }
     } else if api.is_item_level_rejection() {
         BatchOutcome::Rejected {
             status: api.status,
@@ -522,10 +534,22 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                 "ticket_write create",
             )?;
             let mut body = fields.clone();
-            // Default workspace only for create, only when the caller did
-            // not name one, and never treated as authorization.
-            if !body.contains_key("workspace_id")
-                && !fields.contains_key("workspace_id")
+            // Workspace precedence: explicit top-level workspace_id wins over
+            // fields.workspace_id; both present and different is a conflict;
+            // neither present uses the configured default (create only).
+            if let Some(explicit) = params.workspace_id {
+                if let Some(in_fields) = body.get("workspace_id").and_then(Value::as_u64)
+                    && in_fields != u64::from(explicit)
+                {
+                    return Err(Error::InvalidParameter {
+                        name: "workspace_id",
+                        reason: format!(
+                            "top-level workspace_id {explicit} conflicts with fields.workspace_id {in_fields}"
+                        ),
+                    });
+                }
+                body.insert("workspace_id".to_owned(), Value::from(explicit));
+            } else if !body.contains_key("workspace_id")
                 && let Some(workspace) = ctx.workspace
             {
                 body.insert("workspace_id".to_owned(), Value::from(workspace));
@@ -674,7 +698,10 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
 fn write_result(api: ApiResponse, label: &'static str) -> Result<Value, Error> {
     if api.status < 300 {
         match api.value {
-            Some(value) => Ok(value),
+            Some(mut value) => {
+                crate::tools::projection::strip_signed_links(&mut value);
+                Ok(value)
+            }
             None => Ok(serde_json::json!({ "status": api.status })),
         }
     } else if api.is_item_level_rejection() {
@@ -756,11 +783,26 @@ async fn ticket_note(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
         }
     }
     // All attachment content is resolved and bounded before the first
-    // dispatch (batch prevalidation).
+    // dispatch (batch prevalidation). The aggregate cap covers the total
+    // upload across ALL notes in the batch, not just one POST.
     let attachments = resolve_attachments(ctx, &params.attachments).await?;
+    let attachment_total: usize = attachments.iter().map(|(_, bytes)| bytes.len()).sum();
+    let upload_total = attachment_total
+        .checked_mul(bodies.len())
+        .ok_or(Error::BodyTooLarge {
+            kind: crate::error::BodyKind::Binary,
+            limit_bytes: BINARY_AGGREGATE_LIMIT,
+        })?;
+    if upload_total > BINARY_AGGREGATE_LIMIT {
+        return Err(Error::BodyTooLarge {
+            kind: crate::error::BodyKind::Binary,
+            limit_bytes: BINARY_AGGREGATE_LIMIT,
+        });
+    }
     let segments = ["tickets", &params.ticket_id.to_string(), "notes"];
     let ids: Vec<u64> = vec![params.ticket_id; bodies.len()];
-    let receipts = run_batch(&bodies, true, |_index, body| {
+    let continue_on_error = params.continue_on_error.unwrap_or(true);
+    let receipts = run_batch(&bodies, continue_on_error, |_index, body| {
         let body = body.clone();
         let attachments = attachments.clone();
         async move {
@@ -784,27 +826,44 @@ async fn ticket_note_delete(
     let params: TicketNoteDeleteParams = parse_args("ticket_note_delete", args)?;
     check_id("ticket_id", params.ticket_id)?;
     check_id("note_id", params.note_id)?;
-    // Verification happens BEFORE any DELETE: the note must exist on THIS
-    // ticket, be private, and carry source=2 (note). Replies are source=0.
-    let (value, _rate_limit) = ctx
-        .client
-        .get_json(
-            &["tickets", &params.ticket_id.to_string(), "conversations"],
-            &[],
-            "conversations",
-        )
-        .await?;
-    let conversations =
-        value
-            .get("conversations")
-            .and_then(Value::as_array)
-            .ok_or(Error::Schema {
-                detail: "conversations response did not carry a conversations array".to_owned(),
-            })?;
-    let conversation = conversations
-        .iter()
-        .find(|c| c.get("id").and_then(Value::as_i64) == Some(params.note_id as i64));
-    let Some(conversation) = conversation else {
+    // Verification happens BEFORE any DELETE: paginated traversal to find
+    // the note unambiguously on THIS ticket with private=true and source=2.
+    let mut page = 1u32;
+    const PER_PAGE: u32 = 100;
+    let mut matches: Vec<Value> = Vec::new();
+    loop {
+        let (value, _rate_limit) = ctx
+            .client
+            .get_json(
+                &["tickets", &params.ticket_id.to_string(), "conversations"],
+                &[
+                    ("page".to_owned(), page.to_string()),
+                    ("per_page".to_owned(), PER_PAGE.to_string()),
+                ],
+                "conversations",
+            )
+            .await?;
+        let conversations =
+            value
+                .get("conversations")
+                .and_then(Value::as_array)
+                .ok_or(Error::Schema {
+                    detail: "conversations response did not carry a conversations array".to_owned(),
+                })?;
+        for conversation in conversations {
+            if conversation.get("id").and_then(Value::as_i64) == Some(params.note_id as i64) {
+                matches.push(conversation.clone());
+            }
+        }
+        if (conversations.len() as u32) < PER_PAGE {
+            break;
+        }
+        page += 1;
+        if page > 100 {
+            break;
+        }
+    }
+    if matches.is_empty() {
         return Err(Error::InvalidParameter {
             name: "note_id",
             reason: format!(
@@ -812,15 +871,28 @@ async fn ticket_note_delete(
                 params.note_id, params.ticket_id
             ),
         });
-    };
+    }
+    if matches.len() > 1 {
+        return Err(Error::InvalidParameter {
+            name: "note_id",
+            reason: format!(
+                "conversation {} is ambiguous on ticket {} ({} matching entries); no DELETE sent",
+                params.note_id,
+                params.ticket_id,
+                matches.len()
+            ),
+        });
+    }
+    let conversation = &matches[0];
     let source = conversation.get("source").and_then(Value::as_i64);
     let private = conversation.get("private").and_then(Value::as_bool);
     if source == Some(0) {
         return Err(Error::InvalidParameter {
             name: "note_id",
-            reason: "note {note} is a reply (source 0); replies are deleted with the \
-                     ticket's reply tooling, not as notes"
-                .replace("{note}", &params.note_id.to_string()),
+            reason: format!(
+                "note {} is a reply (source 0); replies are deleted with the ticket's reply tooling, not as notes",
+                params.note_id
+            ),
         });
     }
     if private != Some(true) || source != Some(2) {

@@ -117,7 +117,10 @@ async fn catalog_order(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Resul
         .await?;
     if api.status < 300 {
         match api.value {
-            Some(value) => Ok(value),
+            Some(mut value) => {
+                crate::tools::projection::strip_signed_links(&mut value);
+                Ok(value)
+            }
             None => Ok(serde_json::json!({ "status": api.status })),
         }
     } else if api.is_item_level_rejection() {
