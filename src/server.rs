@@ -12,32 +12,40 @@ use std::sync::Arc;
 use rmcp::ErrorData as McpError;
 use rmcp::RoleServer;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ErrorCode, Implementation, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ErrorCode, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 
 use crate::config::Config;
+use crate::error::Error;
 use crate::exchange::Exchange;
 use crate::http::TenantClient;
+use crate::tools;
 
 pub struct FreshserviceServer {
-    #[allow(dead_code)] // used by the tool registry in R2
     client: Arc<TenantClient>,
     exchange: Arc<Exchange>,
-    #[allow(dead_code)] // consumed by the tool registry in R2
     workspace: Option<u32>,
-    #[allow(dead_code)] // consumed by the result budget in R2
     response_budget: usize,
+    /// Tools enabled by the startup category selection, in canonical order.
+    registry: Vec<tools::ToolDef>,
+    /// Every tool definition, used to distinguish unknown names from
+    /// known-but-disabled ones with an actionable rejection.
+    all_defs: Vec<tools::ToolDef>,
 }
 
 impl FreshserviceServer {
     pub fn new(client: TenantClient, exchange: Exchange, config: &Config) -> Self {
+        let all_defs = tools::all_tool_defs();
+        let registry = tools::build_registry(config.categories());
         Self {
             client: Arc::new(client),
             exchange: Arc::new(exchange),
             workspace: config.workspace_id(),
             response_budget: config.response_budget(),
+            registry,
+            all_defs,
         }
     }
 
@@ -58,6 +66,42 @@ impl FreshserviceServer {
             self.exchange.root().display()
         )
     }
+
+    /// Run one enabled tool call end to end: dispatch, budget the result,
+    /// and route errors to the protocol or a sanitized tool failure.
+    async fn run_tool_call(
+        &self,
+        name: &str,
+        args: Option<rmcp::model::JsonObject>,
+    ) -> Result<CallToolResponse, McpError> {
+        let ctx = tools::ToolContext {
+            client: &self.client,
+            exchange: &self.exchange,
+            workspace: self.workspace,
+            budget: self.response_budget,
+        };
+        let outcome = dispatch_tool(&ctx, name, args).await;
+        let finalized = match outcome {
+            Ok(value) => {
+                crate::result_budget::finalize_read(value, self.response_budget, &self.exchange)
+                    .map(|finalized| match finalized {
+                        crate::result_budget::Finalized::Fit(result)
+                        | crate::result_budget::Finalized::Spilled(result)
+                        | crate::result_budget::Finalized::WriteWithheld(result) => result,
+                    })
+            }
+            Err(error) => Err(error),
+        };
+        match finalized {
+            Ok(call_result) => Ok(CallToolResponse::Complete(call_result)),
+            Err(error @ (Error::InvalidParameter { .. } | Error::MissingParameter { .. })) => Err(
+                McpError::new(ErrorCode::INVALID_PARAMS, error.to_string(), None),
+            ),
+            Err(other) => Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                rmcp::model::ContentBlock::text(other.to_string()),
+            ]))),
+        }
+    }
 }
 
 impl rmcp::ServerHandler for FreshserviceServer {
@@ -76,11 +120,20 @@ impl rmcp::ServerHandler for FreshserviceServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        // The registry is populated in R2 (reads) and R3 (writes); until then
-        // the startup selection exposes no tools and every call is unknown.
+        // Exactly the startup-selected tools, in canonical order.
+        let listed = self
+            .registry
+            .iter()
+            .map(|def| {
+                let mut tool =
+                    rmcp::model::Tool::new(def.name, def.description, def.schema.clone());
+                tool.annotations = Some(def.annotations());
+                tool
+            })
+            .collect();
         Ok(ListToolsResult {
             result_type: None,
-            tools: vec![],
+            tools: listed,
             meta: None,
             next_cursor: None,
             ttl_ms: None,
@@ -93,12 +146,47 @@ impl rmcp::ServerHandler for FreshserviceServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        // Zero dispatch: unknown names are rejected before any effect.
-        Err(McpError::new(
-            ErrorCode::INVALID_PARAMS,
-            format!("unknown tool: {}", request.name),
-            None,
-        ))
+        let name = request.name.as_ref();
+        // Zero dispatch: unknown and disabled names are rejected before any
+        // effect, with distinct actionable reasons.
+        let known = self.all_defs.iter().any(|def| def.name == name);
+        let enabled = self.registry.iter().any(|def| def.name == name);
+        if !known {
+            return Err(McpError::new(
+                ErrorCode::INVALID_PARAMS,
+                format!("unknown tool: {name}"),
+                None,
+            ));
+        }
+        if !enabled {
+            return Err(McpError::new(
+                ErrorCode::INVALID_PARAMS,
+                format!("tool {name} is not enabled by the startup category selection"),
+                None,
+            ));
+        }
+        self.run_tool_call(name, request.arguments).await
+    }
+}
+
+/// Route a tool call to its domain module after the registry lookup.
+pub(crate) async fn dispatch_tool(
+    ctx: &tools::ToolContext<'_>,
+    name: &str,
+    args: Option<rmcp::model::JsonObject>,
+) -> Result<serde_json::Value, Error> {
+    match name {
+        "ticket_read" | "ticket_task_read" | "ticket_attachment_download" => {
+            tools::tickets::run(ctx, name, args).await
+        }
+        "requester_read" | "agent_read" | "group_read" => tools::people::run(ctx, name, args).await,
+        "organization_read" => tools::organization::run(ctx, name, args).await,
+        "catalog_read" => tools::catalog::run(ctx, name, args).await,
+        "api_read" => tools::direct::run(ctx, name, args).await,
+        _ => Err(Error::InvalidParameter {
+            name: "tool",
+            reason: format!("unknown tool {name:?}"),
+        }),
     }
 }
 

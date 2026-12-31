@@ -1,0 +1,406 @@
+// pattern: Functional Core + Imperative Shell
+//! Attachment download destinations.
+//!
+//! Tenant attachment metadata may point at tenant-relative routes or at
+//! external storage. Freshservice documents no stable storage host family, so
+//! this module fails closed: the only external destinations accepted are
+//! HTTPS on port 443, the exact host `s3.amazonaws.com`, and the literal
+//! path prefix `/cdn.freshgenie.com/data/helpdesk/attachments/production/`
+//! followed by a nonempty object key — the tuple shown in the official v2
+//! attachment examples. Anything else (regional buckets, sibling hosts, host
+//! suffix lookalikes, partial prefixes, userinfo, fragments, dot segments,
+//! encoded separators, double encoding) is rejected before any network use.
+//!
+//! Transport integrity is layered separately from policy: production
+//! resolution classifies every DNS answer (all must be public; mixed answers
+//! are refused), and the validated addresses are pinned into the client so
+//! the dialer never re-resolves. TLS verifies the peer certificate against
+//! the original hostname. No credentials ride on storage requests, redirects
+//! are disabled, and proxies are disabled by the shared client builder.
+
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use reqwest::Url;
+
+use crate::error::Error;
+
+/// The only accepted external storage host.
+const STORAGE_HOST: &str = "s3.amazonaws.com";
+
+/// The literal path prefix every storage object must sit under.
+const STORAGE_PATH_PREFIX: &str = "/cdn.freshgenie.com/data/helpdesk/attachments/production/";
+
+/// A storage URL that passed destination policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedStorageUrl {
+    url: Url,
+    host: String,
+}
+
+impl ValidatedStorageUrl {
+    /// The validated URL, safe to hand to a transport. It carries no
+    /// credentials and is never logged.
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+}
+
+/// Apply destination policy to a metadata-supplied storage URL.
+pub fn validate_storage_url(raw: &str) -> Result<ValidatedStorageUrl, Error> {
+    let url = Url::parse(raw).map_err(|_| Error::DestinationNotAllowed {
+        reason: "the attachment URL did not parse".to_owned(),
+    })?;
+    if url.scheme() != "https" {
+        return Err(Error::DestinationNotAllowed {
+            reason: "only https storage URLs are accepted".to_owned(),
+        });
+    }
+    if url.port().is_some() {
+        return Err(Error::DestinationNotAllowed {
+            reason: "only the default https port 443 is accepted".to_owned(),
+        });
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::DestinationNotAllowed {
+            reason: "storage URLs must not carry userinfo".to_owned(),
+        });
+    }
+    if url.fragment().is_some() {
+        return Err(Error::DestinationNotAllowed {
+            reason: "storage URLs must not carry fragments".to_owned(),
+        });
+    }
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host != STORAGE_HOST {
+        return Err(Error::DestinationNotAllowed {
+            reason: format!("only the exact host {STORAGE_HOST:?} is accepted (found {host:?})"),
+        });
+    }
+    let path = url.path();
+    let Some(key) = path.strip_prefix(STORAGE_PATH_PREFIX) else {
+        return Err(Error::DestinationNotAllowed {
+            reason: "the path is outside the documented attachment storage prefix".to_owned(),
+        });
+    };
+    validate_object_key(key)?;
+    Ok(ValidatedStorageUrl { url, host })
+}
+
+/// Validate the object key after the storage prefix.
+fn validate_object_key(key: &str) -> Result<(), Error> {
+    if key.is_empty() {
+        return Err(Error::DestinationNotAllowed {
+            reason: "the object key must not be empty".to_owned(),
+        });
+    }
+    if key.contains('\\') || key.contains('\0') {
+        return Err(Error::DestinationNotAllowed {
+            reason: "the object key must not contain separators or control bytes".to_owned(),
+        });
+    }
+    for segment in key.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(Error::DestinationNotAllowed {
+                reason: "the object key must not contain dot or empty segments".to_owned(),
+            });
+        }
+        // Reject percent escapes that decode to separators, controls, or
+        // another escape (double encoding). A literal percent sign in a real
+        // object name is encoded by the upstream as %25, which this rule also
+        // rejects: the conservative subset fails closed.
+        let bytes: Vec<u8> = segment.bytes().collect();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' {
+                if index + 2 >= bytes.len()
+                    || !bytes[index + 1].is_ascii_hexdigit()
+                    || !bytes[index + 2].is_ascii_hexdigit()
+                {
+                    return Err(Error::DestinationNotAllowed {
+                        reason: "the object key contains a malformed escape".to_owned(),
+                    });
+                }
+                let decoded = (hex_value(bytes[index + 1]) << 4) | hex_value(bytes[index + 2]);
+                if decoded == b'/'
+                    || decoded == b'\\'
+                    || decoded == b'%'
+                    || decoded.is_ascii_control()
+                {
+                    return Err(Error::DestinationNotAllowed {
+                        reason: "the object key contains an encoded separator, percent, or \
+                                 control byte"
+                            .to_owned(),
+                    });
+                }
+                index += 3;
+            } else {
+                index += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hex_value(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => 0,
+    }
+}
+
+/// Classify resolved addresses for the dialer: every answer must be a public
+/// address. Any nonpublic answer — or a mix of public and nonpublic answers,
+/// the DNS-rebinding signature — is refused, as is an empty answer set.
+pub fn classify_addresses(addrs: &[IpAddr]) -> Result<Vec<IpAddr>, Error> {
+    if addrs.is_empty() {
+        return Err(Error::DnsRejected {
+            reason: "the host resolved to no addresses".to_owned(),
+        });
+    }
+    let mut pinned = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        if !is_public(*addr) {
+            return Err(Error::DnsRejected {
+                reason: "the host resolved to a nonpublic address".to_owned(),
+            });
+        }
+        pinned.push(*addr);
+    }
+    Ok(pinned)
+}
+
+/// A public, global unicast address, judged by hand against the IANA
+/// special-purpose registries (`IpAddr::is_global` is still unstable).
+/// IPv4-mapped IPv6 is judged by its embedded IPv4 address.
+fn is_public(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_public_v4(v4),
+            None => is_public_v6(v6),
+        },
+    }
+}
+
+fn is_public_v4(v4: std::net::Ipv4Addr) -> bool {
+    let [o1, o2, o3, _o4] = v4.octets();
+    !(v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_unspecified()
+        || v4.is_documentation()
+        || v4.is_multicast()
+        || o1 == 0                                        // this network
+        || (o1 == 100 && (64..128).contains(&o2))         // CGNAT 100.64/10
+        || (o1 == 192 && o2 == 0 && o3 == 0)              // IETF protocol assignments
+        || (o1 == 192 && o2 == 0 && o3 == 2)              // TEST-NET-1
+        || (o1 == 192 && o2 == 88 && o3 == 99)            // 6to4 relay
+        || (o1 == 198 && (o2 == 18 || o2 == 19))          // benchmarking
+        || (o1 == 198 && o2 == 51 && o3 == 100)           // TEST-NET-2
+        || (o1 == 203 && o2 == 0 && o3 == 113)            // TEST-NET-3
+        || o1 >= 240) // reserved + broadcast
+}
+
+fn is_public_v6(v6: std::net::Ipv6Addr) -> bool {
+    let segments = v6.segments();
+    // Unspecified, loopback, IPv4-translated leftovers, documentation,
+    // Teredo/6to4 tunnels, NAT64, discard-only, ULA, link-local, multicast:
+    // all refused; ordinary global unicast (2000::/3 minus the special
+    // ranges) is accepted.
+    !(v6.is_unspecified()
+        || v6.is_loopback()
+        || segments[0] == 0x0064 && segments[1] == 0            // 64:ff9b::/96 NAT64
+        || segments[0] == 0x0100                                // 100::/64 discard
+        || segments[0] == 0x2001 && segments[1] == 0            // Teredo 2001::/32
+        || segments[0] == 0x2001 && segments[1] == 0x0db8       // documentation
+        || segments[0] == 0x2002                                // 6to4 2002::/16
+        || (segments[0] & 0xfe00) == 0xfc00                     // ULA fc00::/7
+        || (segments[0] & 0xffc0) == 0xfe80                     // link-local
+        || (segments[0] & 0xff00) == 0xff00) // multicast
+}
+
+/// Resolve the storage host and classify the answers. Production path only.
+async fn resolve_and_classify(host: &str, port: u16) -> Result<Vec<IpAddr>, Error> {
+    let resolved = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| Error::DnsRejected {
+            reason: "the host could not be resolved".to_owned(),
+        })?
+        .map(|socket| socket.ip())
+        .collect::<Vec<_>>();
+    classify_addresses(&resolved)
+}
+
+/// Download the validated storage URL with pinned addresses: no credentials,
+/// no redirects, no proxies, one deadline, streamed bytes under a hard cap.
+pub async fn download_storage(
+    url: ValidatedStorageUrl,
+    deadline: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Error> {
+    let pinned = resolve_and_classify(url.host(), 443).await?;
+    let sockets: Vec<SocketAddr> = pinned
+        .iter()
+        .map(|addr| SocketAddr::new(*addr, 443))
+        .collect();
+    fetch_storage(url, &sockets, deadline, max_bytes, None).await
+}
+
+/// Fetch a validated storage URL through explicitly pinned socket addresses.
+///
+/// Intended for loopback test doubles: tests inject the controlled peer's
+/// addresses (and, via `extra_root_der`, the test-only trusted CA) after
+/// policy validation. The production entry point derives its sockets from
+/// the classified DNS answers at port 443 and never supplies either override.
+#[doc(hidden)]
+pub async fn fetch_storage(
+    url: ValidatedStorageUrl,
+    pinned: &[SocketAddr],
+    deadline: Duration,
+    max_bytes: usize,
+    extra_root_der: Option<&[u8]>,
+) -> Result<Vec<u8>, Error> {
+    let mut builder = crate::http::client_builder();
+    for socket in pinned {
+        builder = builder.resolve(url.host(), *socket);
+    }
+    if let Some(root) = extra_root_der {
+        let cert = reqwest::Certificate::from_der(root).map_err(|_| Error::ClientInit)?;
+        builder = builder.add_root_certificate(cert);
+    }
+    let client = builder.build().map_err(|_| Error::ClientInit)?;
+    let future = async {
+        let response = client
+            .get(url.url().clone())
+            .send()
+            .await
+            .map_err(|_| Error::Connect)?;
+        let status = response.status();
+        if status.as_u16() == 200 {
+            return crate::http::read_body_limited(
+                response,
+                max_bytes,
+                crate::error::BodyKind::Binary,
+            )
+            .await;
+        }
+        if status.is_redirection() {
+            return Err(Error::UnexpectedRedirect {
+                status: status.as_u16(),
+            });
+        }
+        // Non-200 bodies are dropped unread: never echo storage errors.
+        Err(Error::Upstream {
+            status: status.as_u16(),
+        })
+    };
+    tokio::time::timeout(deadline, future)
+        .await
+        .map_err(|_| Error::Timeout)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PREFIX: &str =
+        "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/";
+
+    fn accepted(url: &str) -> ValidatedStorageUrl {
+        validate_storage_url(url).unwrap_or_else(|e| panic!("{url:?} must be accepted: {e}"))
+    }
+
+    fn rejected(url: &str) -> Error {
+        validate_storage_url(url).expect_err(&format!("{url:?} must be rejected"))
+    }
+
+    #[test]
+    fn accepts_the_documented_storage_tuple() {
+        let valid = accepted(&format!("{PREFIX}19852343/original/api_attach.png"));
+        assert_eq!(valid.host(), "s3.amazonaws.com");
+        // Signed query bytes are preserved for transport.
+        let signed = accepted(&format!(
+            "{PREFIX}9/original/report.pdf?X-Amz-Signature=abc&x=1"
+        ));
+        assert!(
+            signed
+                .url()
+                .query()
+                .unwrap_or_default()
+                .contains("X-Amz-Signature")
+        );
+        // Host case is normalized.
+        accepted(
+            "https://S3.AMAZONAWS.COM/cdn.freshgenie.com/data/helpdesk/attachments/production/1/a.png",
+        );
+    }
+
+    #[test]
+    fn rejects_everything_outside_the_tuple() {
+        for hostile in [
+            "http://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/1/a.png",
+            "https://s3.amazonaws.com:8443/cdn.freshgenie.com/data/helpdesk/attachments/production/1/a.png",
+            "https://s3.amazonaws.com/other/data/helpdesk/attachments/production/1/a.png",
+            "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/",
+            "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/..%2F..%2Fsecret",
+            "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/a/../../secret",
+            "https://evil-s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/1/a.png",
+            "https://s3.amazonaws.com.evil.test/cdn.freshgenie.com/data/helpdesk/attachments/production/1/a.png",
+            "https://s3.amazonaws.com@evil.test/cdn.freshgenie.com/data/helpdesk/attachments/production/1/a.png",
+            "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/1/a.png#frag",
+            "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/1/a%2F..%2Fb.png",
+            "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/1/a%252e%252e.png",
+            "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/1/a%00.png",
+            "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/1/a%zz.png",
+            "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/1//a.png",
+            "not a url at all",
+        ] {
+            let err = rejected(hostile);
+            assert!(
+                matches!(err, Error::DestinationNotAllowed { .. }),
+                "{hostile}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn address_classification_refuses_nonpublic_and_mixed_answers() {
+        let public_v4: IpAddr = "93.184.216.34".parse().unwrap();
+        let public_v6: IpAddr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
+        assert_eq!(
+            classify_addresses(&[public_v4, public_v6]).expect("public set"),
+            vec![public_v4, public_v6]
+        );
+        for hostile in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.0.9",
+            "192.168.1.1",
+            "169.254.1.2",
+            "100.64.0.1",
+            "0.0.0.0",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+            "::1",
+        ] {
+            let addr: IpAddr = hostile.parse().unwrap();
+            assert!(
+                classify_addresses(&[addr]).is_err(),
+                "expected rejection of {hostile}"
+            );
+        }
+        // Mixed answers are refused even though one side is public.
+        let mixed = [public_v4, "192.168.1.1".parse().unwrap()];
+        assert!(classify_addresses(&mixed).is_err());
+        assert!(classify_addresses(&[]).is_err());
+    }
+}

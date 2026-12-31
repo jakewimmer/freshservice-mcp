@@ -44,6 +44,16 @@ impl ApiResponse {
     }
 }
 
+/// One completed tenant attachment fetch.
+#[derive(Debug, Clone)]
+pub struct AttachmentFetch {
+    pub status: u16,
+    /// Location header of a redirect response, for manual destination
+    /// validation. Never logged.
+    pub location: Option<String>,
+    pub bytes: Option<Vec<u8>>,
+}
+
 pub struct TenantClient {
     http: Client,
     api_base: Url,
@@ -272,48 +282,103 @@ impl TenantClient {
     /// Content-Length header. Oversized bodies fail with no partial result.
     pub async fn read_limited(
         &self,
-        mut response: Response,
+        response: Response,
         limit: usize,
         kind: crate::error::BodyKind,
     ) -> Result<Vec<u8>, Error> {
-        if let Some(length) = response.content_length()
-            && length > limit as u64
-        {
+        read_body_limited(response, limit, kind).await
+    }
+
+    /// Fetch one tenant attachment route.
+    ///
+    /// HTTP 200 returns bounded bytes. A redirect is returned as data (status
+    /// plus Location header) without being followed, so the caller can
+    /// validate the destination manually; credentials are never re-sent to
+    /// another host because redirects are disabled at the transport and the
+    /// redirect body is dropped. Auth, throttling, and systemic failures map
+    /// to sanitized errors.
+    pub async fn fetch_attachment(
+        &self,
+        segments: &[&str],
+        max_bytes: usize,
+    ) -> Result<AttachmentFetch, Error> {
+        let url = self.build_url(segments, &[])?;
+        let _permit = self
+            .transfers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::ClientInit)?;
+        let deadline = self.deadline;
+        let future = async {
+            let request = self.prepare(Method::GET, url, None);
+            let response = request.send().await.map_err(|_| Error::Connect)?;
+            let status = response.status().as_u16();
+            match status {
+                200 => Ok(AttachmentFetch {
+                    status,
+                    location: None,
+                    bytes: Some(
+                        read_body_limited(response, max_bytes, crate::error::BodyKind::Binary)
+                            .await?,
+                    ),
+                }),
+                401 => Err(Error::Unauthorized),
+                403 => Err(Error::Forbidden),
+                429 => Err(Error::RateLimited {
+                    info: rate_limit_from(response.headers()),
+                }),
+                404 => Err(Error::NotFound { kind: "attachment" }),
+                300..=399 => {
+                    // The Location header is kept for destination validation
+                    // only; it is never logged or echoed verbatim.
+                    let location = response
+                        .headers()
+                        .get("location")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    Ok(AttachmentFetch {
+                        status,
+                        location,
+                        bytes: None,
+                    })
+                }
+                _ => Err(Error::Upstream { status }),
+            }
+        };
+        tokio::time::timeout(deadline, future)
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+}
+
+/// Stream a response body under a hard size limit, without requiring a
+/// Content-Length header. Oversized bodies fail with no partial result.
+/// Shared by the tenant client and attachment storage fetches.
+pub(crate) async fn read_body_limited(
+    mut response: Response,
+    limit: usize,
+    kind: crate::error::BodyKind,
+) -> Result<Vec<u8>, Error> {
+    if let Some(length) = response.content_length()
+        && length > limit as u64
+    {
+        return Err(Error::BodyTooLarge {
+            kind,
+            limit_bytes: limit,
+        });
+    }
+    let mut body = Vec::with_capacity(64 * 1024);
+    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Body)? {
+        if body.len().saturating_add(chunk.len()) > limit {
             return Err(Error::BodyTooLarge {
                 kind,
                 limit_bytes: limit,
             });
         }
-        let mut body = Vec::with_capacity(64 * 1024);
-        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Body)? {
-            if body.len().saturating_add(chunk.len()) > limit {
-                return Err(Error::BodyTooLarge {
-                    kind,
-                    limit_bytes: limit,
-                });
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
+        body.extend_from_slice(&chunk);
     }
-
-    /// Stream an attachment body under the per-operation aggregate limit.
-    ///
-    /// Used for tenant and storage attachment fetches; the aggregate counter
-    /// is supplied by the caller so one operation spanning several files
-    /// shares one budget.
-    pub async fn read_binary_limited(
-        &self,
-        response: Response,
-        remaining: &mut usize,
-    ) -> Result<Vec<u8>, Error> {
-        let limit = *remaining;
-        let bytes = self
-            .read_limited(response, limit, crate::error::BodyKind::Binary)
-            .await?;
-        *remaining -= bytes.len();
-        Ok(bytes)
-    }
+    Ok(body)
 }
 
 /// The aggregate attachment byte budget for one operation.
@@ -361,9 +426,10 @@ fn validate_query_name(name: &str) -> Result<(), Error> {
 
 /// Extract rate-limit metadata from response headers when present.
 ///
-/// Only bounded digit strings are retained; HTTP-date retry-after and
-/// malformed values are omitted so hostile text cannot reach errors, and
-/// missing values imply nothing about the remaining budget.
+/// Only bounded digit strings are retained, using the documented Freshservice
+/// v2 header names; HTTP-date retry-after and malformed values are omitted so
+/// hostile text cannot reach errors, and missing values imply nothing about
+/// the remaining budget.
 pub fn rate_limit_from(headers: &HeaderMap) -> Option<RateLimitInfo> {
     let value = |name: &str, max_len: usize| {
         headers
@@ -378,9 +444,9 @@ pub fn rate_limit_from(headers: &HeaderMap) -> Option<RateLimitInfo> {
             .map(str::to_owned)
     };
     let info = RateLimitInfo {
-        limit: value("x-ratelimit-limit", 19),
+        total: value("x-ratelimit-total", 19),
         remaining: value("x-ratelimit-remaining", 19),
-        reset: value("x-ratelimit-reset", 19),
+        used: value("x-ratelimit-used-currentrequest", 19),
         retry_after: value("retry-after", crate::limits::MAX_RETRY_AFTER_DIGITS),
     };
     if info.is_empty() { None } else { Some(info) }
@@ -420,6 +486,7 @@ pub fn validation_details(body: Option<&Value>) -> Vec<FieldError> {
             details.push(FieldError {
                 field: "description".to_owned(),
                 message: clean,
+                code: None,
             });
         }
     }
@@ -435,8 +502,17 @@ pub fn validation_details(body: Option<&Value>) -> Vec<FieldError> {
                 .and_then(Value::as_str)
                 .map(sanitize_untrusted)
                 .unwrap_or_default();
+            let code = error
+                .get("code")
+                .and_then(Value::as_str)
+                .map(|c| sanitize_text(c, 80))
+                .filter(|c| !c.is_empty());
             if !message.is_empty() {
-                details.push(FieldError { field, message });
+                details.push(FieldError {
+                    field,
+                    message,
+                    code,
+                });
             }
         }
     }
@@ -448,6 +524,7 @@ pub fn validation_details(body: Option<&Value>) -> Vec<FieldError> {
                     details.push(FieldError {
                         field: key.to_owned(),
                         message: clean,
+                        code: None,
                     });
                     break;
                 }
@@ -658,10 +735,10 @@ mod tests {
     #[test]
     fn rate_limit_from_accepts_only_bounded_digits() {
         let mut headers = HeaderMap::new();
-        headers.insert("x-ratelimit-limit", HeaderValue::from_static("100"));
+        headers.insert("x-ratelimit-total", HeaderValue::from_static("100"));
         headers.insert("retry-after", HeaderValue::from_static("30"));
         let info = rate_limit_from(&headers).expect("numeric headers produce info");
-        assert_eq!(info.limit.as_deref(), Some("100"));
+        assert_eq!(info.total.as_deref(), Some("100"));
         assert_eq!(info.retry_after.as_deref(), Some("30"));
         headers.insert(
             "retry-after",

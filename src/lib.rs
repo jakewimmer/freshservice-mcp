@@ -6,6 +6,7 @@
 //! client, attachment exchange, result budgeting, MCP server, and stdio
 //! executable (imperative shell).
 pub mod config;
+pub mod download;
 pub mod error;
 pub mod exchange;
 pub mod http;
@@ -15,3 +16,4 @@ pub mod logging;
 pub mod origin;
 pub mod result_budget;
 pub mod server;
+pub mod tools;

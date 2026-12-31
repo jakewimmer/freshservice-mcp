@@ -156,19 +156,34 @@ async fn valid_startup_serves_and_exits_cleanly_on_eof() {
     let mut process = StdioProcess::spawn(&args, &valid_env());
     process.initialize().await;
 
-    // R1 registry: the startup selection exposes no tools yet, and tools/list
-    // answers with the empty inventory.
+    // R2 registry: the tickets selection advertises exactly its three read
+    // tools with read-only annotations.
     process
         .send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
         .await;
     let listing = process.read_frame(1).await;
-    assert!(
-        listing["result"]["tools"]
-            .as_array()
-            .expect("tools")
-            .is_empty(),
-        "R1 exposes no tools: {listing}"
+    let tools = listing["result"]["tools"].as_array().expect("tools");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "ticket_read",
+            "ticket_task_read",
+            "ticket_attachment_download"
+        ],
+        "the startup selection advertises exactly its read tools: {listing}"
     );
+    for tool in tools {
+        assert_eq!(
+            tool["annotations"]["readOnlyHint"],
+            json!(true),
+            "R2 read tools must be annotated read-only: {tool}"
+        );
+        assert!(tool["inputSchema"].is_object(), "{tool}");
+    }
 
     process.close_stdin();
     let status = wait_with_timeout(&mut process.child, "valid startup").await;
@@ -195,7 +210,7 @@ async fn unknown_tool_call_is_rejected_without_dispatch() {
     process
         .send(json!({
             "jsonrpc": "2.0", "id": 7, "method": "tools/call",
-            "params": {"name": "ticket_read", "arguments": {"ticket_id": 1}}
+            "params": {"name": "nonexistent_tool", "arguments": {}}
         }))
         .await;
     let reply = tokio::time::timeout(Duration::from_secs(5), process.read_frame(7)).await;
@@ -204,8 +219,60 @@ async fn unknown_tool_call_is_rejected_without_dispatch() {
         frame["error"].is_object(),
         "an unknown tool must be a JSON-RPC error: {frame}"
     );
+    assert!(
+        frame["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown tool")),
+        "the rejection must name the problem: {frame}"
+    );
     process.close_stdin();
     let status = wait_with_timeout(&mut process.child, "unknown tool").await;
+    assert_eq!(status.code(), Some(0));
+}
+
+#[tokio::test]
+async fn disabled_tool_call_is_rejected_without_dispatch() {
+    // api_read exists but the tickets-only selection does not enable it: the
+    // call is rejected as disabled (distinct from unknown) with zero network
+    // dispatch, and the tool is absent from listing.
+    let args: Vec<&str> = vec!["--categories", "tickets"];
+    let mut process = StdioProcess::spawn(&args, &valid_env());
+    process.initialize().await;
+    process
+        .send(json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {"name": "api_read", "arguments": {"path": "tickets"}}
+        }))
+        .await;
+    let frame = tokio::time::timeout(Duration::from_secs(5), process.read_frame(8))
+        .await
+        .expect("a rejection within 5s; zero dispatch must not stall on DNS");
+    assert!(
+        frame["error"].is_object(),
+        "a disabled tool must be a JSON-RPC error: {frame}"
+    );
+    assert!(
+        frame["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("not enabled")),
+        "the rejection must explain the startup selection: {frame}"
+    );
+    process
+        .send(json!({"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}}))
+        .await;
+    let listing = process.read_frame(9).await;
+    let names: Vec<&str> = listing["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(
+        !names.contains(&"api_read"),
+        "disabled tool must not be listed: {names:?}"
+    );
+    process.close_stdin();
+    let status = wait_with_timeout(&mut process.child, "disabled tool").await;
     assert_eq!(status.code(), Some(0));
 }
 

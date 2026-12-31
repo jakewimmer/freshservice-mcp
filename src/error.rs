@@ -10,20 +10,22 @@
 /// Rate-limit metadata captured from upstream response headers.
 ///
 /// Header values are retained only in bounded numeric forms; absent headers
-/// are `None` and must never be interpreted as an unlimited budget.
+/// are `None` and must never be interpreted as an unlimited budget. Names
+/// follow the documented Freshservice v2 headers (`X-RateLimit-Total`,
+/// `X-RateLimit-Remaining`, `X-RateLimit-Used-CurrentRequest`, `Retry-After`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateLimitInfo {
-    pub limit: Option<String>,
+    pub total: Option<String>,
     pub remaining: Option<String>,
-    pub reset: Option<String>,
+    pub used: Option<String>,
     pub retry_after: Option<String>,
 }
 
 impl RateLimitInfo {
     pub fn is_empty(&self) -> bool {
-        self.limit.is_none()
+        self.total.is_none()
             && self.remaining.is_none()
-            && self.reset.is_none()
+            && self.used.is_none()
             && self.retry_after.is_none()
     }
 }
@@ -49,6 +51,8 @@ impl std::fmt::Display for BodyKind {
 pub struct FieldError {
     pub field: String,
     pub message: String,
+    /// Machine-readable upstream error code, when supplied (HTTP 400 only).
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -185,9 +189,9 @@ fn rate_limit_suffix(info: &Option<RateLimitInfo>) -> String {
             let _ = write!(detail, "; {label}={value}");
         }
     };
-    part("limit", &info.limit);
+    part("total", &info.total);
     part("remaining", &info.remaining);
-    part("reset", &info.reset);
+    part("used", &info.used);
     part("retry_after", &info.retry_after);
     detail
 }
@@ -200,7 +204,11 @@ fn validation_suffix(details: &[FieldError]) -> String {
     let mut rendered = String::new();
     for detail in details.iter().take(8) {
         use std::fmt::Write as _;
-        let _ = write!(rendered, "; field {}: {}", detail.field, detail.message);
+        let _ = write!(rendered, "; field {}", detail.field);
+        if let Some(code) = &detail.code {
+            let _ = write!(rendered, " [{code}]");
+        }
+        let _ = write!(rendered, ": {}", detail.message);
     }
     rendered
 }
@@ -263,12 +271,12 @@ mod tests {
         let empty = None;
         assert_eq!(rate_limit_suffix(&empty), "");
         let info = Some(RateLimitInfo {
-            limit: Some("100".to_owned()),
+            total: Some("100".to_owned()),
             remaining: None,
-            reset: None,
+            used: None,
             retry_after: Some("30".to_owned()),
         });
-        assert_eq!(rate_limit_suffix(&info), "; limit=100; retry_after=30");
+        assert_eq!(rate_limit_suffix(&info), "; total=100; retry_after=30");
     }
 
     #[test]
@@ -277,7 +285,11 @@ mod tests {
         let details = vec![FieldError {
             field: "status".to_owned(),
             message: "is invalid".to_owned(),
+            code: Some("invalid_value".to_owned()),
         }];
-        assert_eq!(validation_suffix(&details), "; field status: is invalid");
+        assert_eq!(
+            validation_suffix(&details),
+            "; field status [invalid_value]: is invalid"
+        );
     }
 }
