@@ -188,6 +188,43 @@ async fn chunked_body_without_content_length_is_capped() {
 }
 
 #[tokio::test]
+async fn stalled_body_after_headers_hits_the_operation_deadline() {
+    // Valid response headers plus one chunk, then the peer holds the
+    // connection open without completing the body. The client deadline must
+    // fire (Error::Timeout) — a timeout scoped to request.send() alone would
+    // hang here. The outer guard is far longer than the client deadline so
+    // only the production deadline can end the operation.
+    let stalled = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n".to_vec();
+    let mut journal = RawJournal::start(ResponseScript::Stall(stalled));
+    let api_base: reqwest::Url = format!("http://{}/api/v2", journal.addr).parse().unwrap();
+    let client = TenantClient::new_for_testing(
+        api_base,
+        "synthetic-key",
+        Duration::from_secs(1),
+        JSON_BODY_LIMIT,
+    )
+    .unwrap_or_else(|e| panic!("test client must build: {e}"));
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.get_json(&["tickets"], &[], "tickets"),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let inner = outcome.expect("the client deadline must end the operation");
+    let error = inner.expect_err("a stalled body must fail as a timeout");
+    assert!(
+        matches!(error, freshservice_mcp::error::Error::Timeout),
+        "expected Timeout, got {error}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(10),
+        "the deadline must fire near the client deadline, not instantly or late: {elapsed:?}"
+    );
+    journal.abort();
+}
+
+#[tokio::test]
 async fn raw_journal_detects_deliberate_disconnect() {
     let journal = RawJournal::start(ResponseScript::Abort);
     let api_base: reqwest::Url = format!("http://{}/api/v2", journal.addr).parse().unwrap();

@@ -13,6 +13,27 @@
 //! written and an existing file is never replaced. On other platforms the
 //! same operations run through std with pre-open metadata checks; those
 //! weaker guarantees are documented in the README rather than hidden.
+//!
+//! # Platform trust boundary for publication
+//!
+//! An operator-selected root is, by definition, writable by whoever the
+//! operator grants access. Within this design a party that can write the
+//! root can (a) pre-create final names, which makes publication fail safely
+//! with `EEXIST` rather than overwrite, and (b) plant files that agents may
+//! read by name — reading is confined to the root, so planted content is
+//! exposed only to agents who could list the directory anyway.
+//!
+//! Staging-name mutation differs **by platform**. On Linux the publish links
+//! the held staging descriptor through `/proc/self/fd` with
+//! `AT_SYMLINK_FOLLOW`, so the published inode is the staged one; if a
+//! mutator replaces the staging name, the held inode becomes deleted and the
+//! kernel refuses the link, so publication fails closed instead of
+//! publishing planted content. On other Unix targets the staging name is
+//! re-resolved at link time; there, a mutator able to replace the staging
+//! name could substitute published content, so those platforms must only be
+//! used where the exchange root is protected from third-party writers. The
+//! staged file is always removed by name after publication; on Linux the
+//! publication itself never depended on that name.
 
 use std::fs::File;
 use std::io::Write as _;
@@ -77,9 +98,11 @@ impl Exchange {
         // Enforce owner-only permissions on the root regardless of the
         // platform default or umask.
         restrict_root_permissions(&root)?;
+        #[cfg(unix)]
         let dir_fd = open_root_dir(&root)?;
         Ok(Self {
             root,
+            #[cfg(unix)]
             dir_fd,
             _temp: Some(temp),
             persists: false,
@@ -100,9 +123,11 @@ impl Exchange {
         let canonical = std::fs::canonicalize(dir).map_err(|e| Error::ExchangeInit {
             reason: format!("failed to resolve the attachment directory: {e}"),
         })?;
+        #[cfg(unix)]
         let dir_fd = open_root_dir(&canonical)?;
         Ok(Self {
             root: canonical,
+            #[cfg(unix)]
             dir_fd,
             _temp: None,
             persists: true,
@@ -379,7 +404,7 @@ impl Exchange {
         })?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(Error::ExchangeNotRegular {
-                name: sanitize_text(name),
+                name: crate::error::sanitize_text(name, 80),
             });
         }
         if metadata.len() > max_bytes as u64 {
@@ -486,13 +511,6 @@ fn open_root_dir(root: &Path) -> Result<std::os::fd::OwnedFd, Error> {
     .map_err(|e| Error::ExchangeInit {
         reason: format!("failed to open the exchange directory: {e}"),
     })
-}
-
-/// Non-Unix platforms have no directory handle; rooted operations fall back
-/// to path-based checks inside the per-operation methods.
-#[cfg(not(unix))]
-fn open_root_dir(_root: &Path) -> Result<(), Error> {
-    Ok(())
 }
 
 /// Read a file fully under a byte bound.
@@ -658,6 +676,48 @@ mod tests {
         );
         // The held inode itself is intact for diagnostics.
         drop(stage);
+    }
+
+    #[test]
+    fn stage_creation_is_exclusive_never_overwrites_a_staging_entry() {
+        let exchange = private_exchange();
+        // Deterministic O_EXCL evidence at the staging primitive: a second
+        // create with the same name must fail as a collision, leaving the
+        // first staged content intact.
+        let mut first = exchange.create_stage_file().expect("first stage");
+        first.file.write_all(b"first").expect("write first");
+        first.file.sync_all().expect("sync first");
+        let collision = exchange.create_stage(&first.name);
+        assert!(
+            matches!(collision, Err(StageError::Exists)),
+            "re-creating a staging name must collide: {collision:?}"
+        );
+        drop(first);
+        // And the published path reuses the same exclusivity.
+        let file = exchange.publish_bytes("doc.txt", b"body").expect("publish");
+        assert!(file.absolute_path.is_file());
+    }
+
+    #[test]
+    fn failed_link_aborts_publication_without_partial_visibility() {
+        let exchange = private_exchange();
+        // A namer that yields an unresolvable final path makes the link fail
+        // with a non-EEXIST error after the staged write completed: the
+        // staged bytes must never become visible under any name and the stage
+        // must be cleaned up.
+        let published = exchange.publish_with_namer("doc", ".json", b"content", &|| {
+            "unresolvable/dir/target".to_owned()
+        });
+        assert!(published.is_err(), "an unresolvable link target must fail");
+        let entries: Vec<String> = std::fs::read_dir(exchange.root())
+            .expect("list root")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "a failed publication must leave no files behind: {entries:?}"
+        );
     }
 
     #[test]

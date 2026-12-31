@@ -192,7 +192,7 @@ pub async fn assert_request_journal(server: &MockServer, expected: &[(&str, &str
 /// responds with scripted raw bytes (or aborts the connection).
 pub struct RawJournal {
     pub addr: std::net::SocketAddr,
-    handle: tokio::task::JoinHandle<RecordedRequest>,
+    handle: Option<tokio::task::JoinHandle<RecordedRequest>>,
 }
 
 pub struct RecordedRequest {
@@ -207,6 +207,9 @@ pub enum ResponseScript {
     Bytes(Vec<u8>),
     /// Accept and immediately abort the connection.
     Abort,
+    /// Write these bytes and then hold the connection open forever without
+    /// closing (a stalled peer). The recorded request is never produced.
+    Stall(Vec<u8>),
 }
 
 impl RawJournal {
@@ -234,14 +237,36 @@ impl RawJournal {
                     // connection end before any response bytes.
                     drop(reader);
                 }
+                ResponseScript::Stall(bytes) => {
+                    let mut writer = reader.into_inner();
+                    writer.write_all(bytes).await.expect("write scripted bytes");
+                    writer.flush().await.expect("flush");
+                    // Hold the connection open forever: a stalled peer. The
+                    // parked task keeps the socket alive until aborted.
+                    std::future::pending::<()>().await;
+                }
             }
             request
         });
-        Self { addr, handle }
+        Self {
+            addr,
+            handle: Some(handle),
+        }
     }
 
-    pub async fn request(self) -> RecordedRequest {
-        self.handle.await.expect("journal task must not panic")
+    /// Abort the journal task (releasing a stalled connection).
+    pub fn abort(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+
+    pub async fn request(mut self) -> RecordedRequest {
+        self.handle
+            .take()
+            .expect("journal task must be present")
+            .await
+            .expect("journal task must not panic")
     }
 }
 
