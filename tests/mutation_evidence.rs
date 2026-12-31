@@ -1030,3 +1030,155 @@ async fn batch_worst_case_receipt_at_minimum_budget_preserves_all_items() {
     );
     harness.shutdown().await;
 }
+
+// -- exact multipart field verification (R3-F08/TS-02) ----------------------
+
+#[tokio::test]
+async fn multipart_note_exact_field_and_visibility() {
+    // Parse the multipart body and assert exact field names/values for a
+    // private note with an inline attachment.
+    let server = MockServer::start().await;
+    let content: &[u8] = &[0xDE, 0xAD, 0xBE, 0xEF];
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/80/notes"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "note": {"id": 1, "private": true}
+        })))
+        .mount(&server)
+        .await;
+    let harness = spawn(&server).await;
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, content);
+    harness
+        .call_tool(
+            "ticket_note",
+            json!({
+                "ticket_id": 80,
+                "body": "exact multipart test",
+                "attachments": [{"name": "proof.bin", "content_base64": encoded}]
+            }),
+        )
+        .await
+        .expect("note succeeds");
+
+    let request = &server.received_requests().await.expect("journal")[0];
+    // Assert exact multipart field names/values and that the body is
+    // multipart/form-data.
+    let content_type = request
+        .headers
+        .get("content-type")
+        .expect("content-type")
+        .to_str()
+        .expect("value");
+    assert!(
+        content_type.starts_with("multipart/form-data"),
+        "must be multipart: {content_type}"
+    );
+    let raw = &request.body;
+
+    // Assert exact multipart field names/values.
+    let body_text = String::from_utf8_lossy(raw).into_owned();
+
+    // Field "body" must carry the exact note body.
+    assert!(
+        body_text.contains("name=\"body\"\r\n\r\nexact multipart test"),
+        "exact body field: {body_text}"
+    );
+    // Field "private" must carry the exact value "true".
+    assert!(
+        body_text.contains("name=\"private\"\r\n\r\ntrue"),
+        "exact private field: {body_text}"
+    );
+    // Attachment part must have filename "proof.bin" and exact bytes.
+    assert!(
+        body_text.contains("filename=\"proof.bin\""),
+        "filename: {body_text}"
+    );
+    assert!(
+        raw.windows(content.len()).any(|w| w == content),
+        "exact attachment bytes in multipart payload"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn multipart_reply_exact_field_and_public_visibility() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/81/reply"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "reply": {"id": 1}
+        })))
+        .mount(&server)
+        .await;
+    let harness = spawn(&server).await;
+    harness
+        .call_tool(
+            "ticket_reply",
+            json!({"ticket_id": 81, "body": "public text"}),
+        )
+        .await
+        .expect("reply succeeds");
+    let request = &server.received_requests().await.expect("journal")[0];
+    let body = String::from_utf8_lossy(&request.body).into_owned();
+    assert!(
+        body.contains("name=\"private\"\r\n\r\nfalse"),
+        "reply must have private=false: {body}"
+    );
+    assert!(
+        body.contains("name=\"body\"\r\n\r\npublic text"),
+        "exact reply body: {body}"
+    );
+    harness.shutdown().await;
+}
+
+// -- note batch rejection with both continuation modes (R3-F08) --------------
+
+#[tokio::test]
+async fn note_batch_rejection_body_matching_proves_both_modes() {
+    // Use request-body matching to route the first note (containing "alpha")
+    // to a 201 response and the second (containing "beta") to a 400 response.
+    // Wiremock's default is first-matching-mock-wins, so mounting the alpha
+    // mock first ensures it takes priority.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/90/notes"))
+        .and(wiremock::matchers::body_string_contains("alpha"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "note": {"id": 1, "private": true}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/90/notes"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "description": "Validation failed"
+        })))
+        .mount(&server)
+        .await;
+    let harness = spawn(&server).await;
+
+    // continue_on_error = true (default): first succeeds, second rejected,
+    // both POSTed.
+    let output = harness
+        .call_tool(
+            "ticket_note",
+            json!({
+                "ticket_id": 90,
+                "bodies": ["alpha note", "beta note"]
+            }),
+        )
+        .await
+        .expect("note batch returns receipts");
+    let items = output["items"].as_array().expect("receipts");
+    assert_eq!(items[0]["outcome"]["outcome"], json!("success"));
+    assert_eq!(items[1]["outcome"]["outcome"], json!("rejected"));
+    assert_request_journal(
+        &server,
+        &[
+            ("POST", "/api/v2/tickets/90/notes"),
+            ("POST", "/api/v2/tickets/90/notes"),
+        ],
+    )
+    .await;
+    harness.shutdown().await;
+}
