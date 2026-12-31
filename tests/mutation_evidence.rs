@@ -312,9 +312,10 @@ async fn reply_maps_to_public_multipart_post() {
     };
 
     let p0_text = String::from_utf8_lossy(part_slices[0]).into_owned();
-    assert!(
-        p0_text.contains("name=\"body\""),
-        "part 0 must be body: {p0_text}"
+    let p0_disposition = p0_text.split("\r\n").next().unwrap_or("");
+    assert_eq!(
+        p0_disposition, "Content-Disposition: form-data; name=\"body\"",
+        "reply part 0 Content-Disposition must be exact"
     );
     let body_content = &part_slices[0][header_end(part_slices[0])..];
     assert_eq!(
@@ -324,9 +325,10 @@ async fn reply_maps_to_public_multipart_post() {
     );
 
     let p1_text = String::from_utf8_lossy(part_slices[1]).into_owned();
-    assert!(
-        p1_text.contains("name=\"private\""),
-        "part 1 must be private: {p1_text}"
+    let p1_disposition = p1_text.split("\r\n").next().unwrap_or("");
+    assert_eq!(
+        p1_disposition, "Content-Disposition: form-data; name=\"private\"",
+        "reply part 1 Content-Disposition must be exact"
     );
     let private_content = &part_slices[1][header_end(part_slices[1])..];
     assert_eq!(
@@ -1199,12 +1201,13 @@ async fn multipart_note_exact_field_and_visibility() {
             + 4
     };
 
-    // Part 1: body field with exact value.
+    // Part 1: body field with exact Content-Disposition and value.
     let p0 = part_slices[0];
     let p0_text = String::from_utf8_lossy(p0).into_owned();
-    assert!(
-        p0_text.contains("name=\"body\""),
-        "part 0 must be body: {p0_text}"
+    let p0_disposition = p0_text.split("\r\n").next().unwrap_or("");
+    assert_eq!(
+        p0_disposition, "Content-Disposition: form-data; name=\"body\"",
+        "part 0 Content-Disposition must be exact"
     );
     let body_content = &p0[part_header_end(p0)..];
     assert_eq!(
@@ -1213,12 +1216,13 @@ async fn multipart_note_exact_field_and_visibility() {
         "body field value"
     );
 
-    // Part 2: private field with exact value "true".
+    // Part 2: private field with exact Content-Disposition and value.
     let p1 = part_slices[1];
     let p1_text = String::from_utf8_lossy(p1).into_owned();
-    assert!(
-        p1_text.contains("name=\"private\""),
-        "part 1 must be private: {p1_text}"
+    let p1_disposition = p1_text.split("\r\n").next().unwrap_or("");
+    assert_eq!(
+        p1_disposition, "Content-Disposition: form-data; name=\"private\"",
+        "part 1 Content-Disposition must be exact"
     );
     let private_content = &p1[part_header_end(p1)..];
     assert_eq!(
@@ -1227,12 +1231,14 @@ async fn multipart_note_exact_field_and_visibility() {
         "private field value"
     );
 
-    // Part 3: attachment with filename and exact byte-for-byte content.
+    // Part 3: attachment with exact Content-Disposition and byte-for-byte content.
     let p2 = part_slices[2];
     let p2_text = String::from_utf8_lossy(p2).into_owned();
-    assert!(
-        p2_text.contains("filename=\"proof.bin\""),
-        "part 2 must be the attachment: {p2_text}"
+    let p2_disposition = p2_text.split("\r\n").next().unwrap_or("");
+    assert_eq!(
+        p2_disposition,
+        "Content-Disposition: form-data; name=\"attachments[]\"; filename=\"proof.bin\"",
+        "part 2 Content-Disposition must be exact"
     );
     let att_content = &p2[part_header_end(p2)..];
     // Byte-for-byte equality proves no appended or corrupted bytes.
