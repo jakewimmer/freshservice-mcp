@@ -910,7 +910,7 @@ async fn processed_but_disconnected_is_unknown_not_success() {
         error.contains("connect") || error.contains("failed"),
         "{error}"
     );
-    let _ = journal.request().await;
+    let _ = journal.requests();
     harness.shutdown().await;
 }
 
@@ -1035,7 +1035,7 @@ async fn batch_first_write_processed_then_disconnected_yields_unknown_and_not_at
     assert_eq!(items[0]["outcome"]["outcome"], json!("unknown"));
     assert_eq!(items[1]["outcome"]["outcome"], json!("not_attempted"));
     // No replay: exactly one PUT on the wire.
-    let request = journal.request().await;
+    let request = journal.requests()[0].clone();
     assert_eq!(request.method, "PUT");
     assert_eq!(request.path, "/api/v2/tickets/1");
     harness.shutdown().await;

@@ -8,7 +8,7 @@
 cargo build --release --locked
 ```
 
-Requires Rust 1.100+ (see `rust-toolchain.toml`). No network access is needed to build.
+Requires Rust 1.100+ (see `rust-toolchain.toml`). A clean build requires network access to fetch dependencies; after the first build, the local cache is sufficient.
 
 ## Environment and startup
 
@@ -98,6 +98,40 @@ Unix (Linux) uses directory-handle-rooted file operations (`openat` with `O_NOFO
 | `tool X is not enabled by the startup category selection` | Add the category to `--categories`. |
 | `attachment destination is not allowed` | The storage URL is outside the documented tuple; the server fails closed. |
 | Spilled reads | Lower `per_page`, narrow filters, or raise `--max-response-bytes`. |
+
+## Launch profiles
+
+```bash
+# Full 19-tool server (all domain + direct API categories)
+FRESHSERVICE_DOMAIN=mycompany.freshservice.io \
+FRESHSERVICE_API_KEY=your-key-here \
+./target/release/freshservice-mcp --categories all,api_all
+
+# Ticket-focused triage (10 tools, no writes beyond ticket ops)
+FRESHSERVICE_DOMAIN=mycompany.freshservice.io \
+FRESHSERVICE_API_KEY=your-key-here \
+./target/release/freshservice-mcp --categories tickets
+
+# Read-only triage (8 read-only tools across all domains)
+FRESHSERVICE_DOMAIN=mycompany.freshservice.io \
+FRESHSERVICE_API_KEY=your-key-here \
+./target/release/freshservice-mcp --categories tickets,people,organization,catalog
+
+# Direct API access only (3 tools)
+FRESHSERVICE_DOMAIN=mycompany.freshservice.io \
+FRESHSERVICE_API_KEY=your-key-here \
+./target/release/freshservice-mcp --categories api_all
+
+# With a default workspace and a persistent attachment directory
+FRESHSERVICE_DOMAIN=mycompany.freshservice.io \
+FRESHSERVICE_API_KEY=your-key-here \
+./target/release/freshservice-mcp \
+  --categories all,api_all \
+  --workspace-id 3 \
+  --attachment-dir /var/lib/freshservice-mcp/exchange
+```
+
+Never pass the API key as a CLI argument; always inject it through the environment. The `--help` flag lists all accepted flags.
 
 ## Local verification
 

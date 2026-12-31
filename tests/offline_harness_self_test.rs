@@ -139,7 +139,7 @@ async fn raw_journal_records_method_path_and_detects_truncation() {
         outcome.is_ok() && outcome.unwrap().is_err(),
         "a truncated body must produce a bounded error"
     );
-    let request = journal.request().await;
+    let request = journal.requests()[0].clone();
     assert_eq!(request.method, "GET");
     assert_eq!(request.path, "/api/v2/tickets");
     // Tenant auth rides on tenant calls.
@@ -184,7 +184,7 @@ async fn chunked_body_without_content_length_is_capped() {
         matches!(error, freshservice_mcp::error::Error::BodyTooLarge { .. }),
         "expected BodyTooLarge, got {error}"
     );
-    let _ = journal.request().await;
+    let _ = journal.requests();
 }
 
 #[tokio::test]

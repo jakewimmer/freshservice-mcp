@@ -201,13 +201,16 @@ pub async fn assert_request_journal(server: &MockServer, expected: &[(&str, &str
     }
 }
 
-/// A scripted loopback TCP server that records exactly one request and
-/// responds with scripted raw bytes (or aborts the connection).
+/// A scripted loopback TCP server that records full requests (including
+/// body) across multiple connections and responds with scripted raw bytes,
+/// aborts, or stalls mid-body.
 pub struct RawJournal {
     pub addr: std::net::SocketAddr,
-    handle: Option<tokio::task::JoinHandle<RecordedRequest>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+    recorded: Arc<Mutex<Vec<RecordedRequest>>>,
 }
 
+#[derive(Debug, Clone)]
 pub struct RecordedRequest {
     pub method: String,
     pub path: String,
@@ -226,7 +229,9 @@ pub enum ResponseScript {
 }
 
 impl RawJournal {
-    /// Start a one-shot listener.
+    /// Start a listener that accepts up to 8 sequential connections, reads
+    /// each full request (including Content-Length-delimited body), records
+    /// it, and applies the script.
     pub fn start(script: ResponseScript) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
@@ -234,36 +239,40 @@ impl RawJournal {
             .set_nonblocking(true)
             .expect("listener must be nonblocking for the async runtime");
         let listener = tokio::net::TcpListener::from_std(listener).expect("async listener");
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::clone(&recorded);
         let handle = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept one connection");
-            let mut reader = BufReader::new(stream);
-            let request = read_request(&mut reader).await;
-            match &script {
-                ResponseScript::Bytes(bytes) => {
-                    let mut writer = reader.into_inner();
-                    writer.write_all(bytes).await.expect("write scripted bytes");
-                    writer.flush().await.expect("flush");
-                    // Close cleanly.
-                }
-                ResponseScript::Abort => {
-                    // Close immediately without responding: the peer sees the
-                    // connection end before any response bytes.
-                    drop(reader);
-                }
-                ResponseScript::Stall(bytes) => {
-                    let mut writer = reader.into_inner();
-                    writer.write_all(bytes).await.expect("write scripted bytes");
-                    writer.flush().await.expect("flush");
-                    // Hold the connection open forever: a stalled peer. The
-                    // parked task keeps the socket alive until aborted.
-                    std::future::pending::<()>().await;
+            for _ in 0..8 {
+                let (stream, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(_) => return,
+                };
+                let mut reader = BufReader::new(stream);
+                let request = read_full_request(&mut reader).await;
+                shared.lock().expect("record lock").push(request.clone());
+                match &script {
+                    ResponseScript::Bytes(bytes) => {
+                        let mut writer = reader.into_inner();
+                        writer.write_all(bytes).await.expect("write scripted bytes");
+                        writer.flush().await.expect("flush");
+                    }
+                    ResponseScript::Abort => {
+                        drop(reader);
+                        return;
+                    }
+                    ResponseScript::Stall(bytes) => {
+                        let mut writer = reader.into_inner();
+                        writer.write_all(bytes).await.expect("write scripted bytes");
+                        writer.flush().await.expect("flush");
+                        std::future::pending::<()>().await;
+                    }
                 }
             }
-            request
         });
         Self {
             addr,
             handle: Some(handle),
+            recorded,
         }
     }
 
@@ -274,12 +283,72 @@ impl RawJournal {
         }
     }
 
-    pub async fn request(mut self) -> RecordedRequest {
-        self.handle
-            .take()
-            .expect("journal task must be present")
-            .await
-            .expect("journal task must not panic")
+    /// All recorded requests so far.
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.recorded.lock().expect("record lock").clone()
+    }
+
+    /// Await task completion (for single-connection scripts).
+    pub async fn wait(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.await.expect("journal task must not panic");
+        }
+    }
+}
+
+/// Read a complete HTTP request including its Content-Length-delimited body.
+async fn read_full_request(reader: &mut BufReader<tokio::net::TcpStream>) -> RecordedRequest {
+    let mut head = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        let read = reader.read(&mut buffer).await.unwrap_or(0);
+        if read == 0 {
+            break;
+        }
+        head.extend_from_slice(&buffer[..read]);
+        if head.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let head_text = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = head_text.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split(' ');
+    let method = parts.next().unwrap_or_default().to_owned();
+    let path = parts.next().unwrap_or_default().to_owned();
+    let mut authorization = None;
+    let mut content_length: usize = 0;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("authorization") {
+                authorization = Some(value.to_owned());
+            } else if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.parse().unwrap_or(0);
+            }
+        }
+    }
+    // Read the body if Content-Length indicates one.
+    let header_len = head
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .unwrap_or(head.len());
+    let mut body = head[header_len..].to_vec();
+    while body.len() < content_length {
+        let read = reader.read(&mut buffer).await.unwrap_or(0);
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&buffer[..read]);
+    }
+    body.truncate(content_length);
+    RecordedRequest {
+        method,
+        path,
+        authorization,
+        body,
     }
 }
 
