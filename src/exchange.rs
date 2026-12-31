@@ -745,27 +745,43 @@ mod tests {
     }
 
     #[test]
-    fn failed_staged_write_never_exposes_a_final_file() {
+    fn failed_staged_write_never_exposes_a_final_file_and_cleans_the_stage() {
         let exchange = private_exchange();
-        // Drive the publication path with a staged file whose write fails
-        // before completion: the descriptor is opened read-only, so the very
-        // first write fails at the OS level (EBADF). No link is ever reached.
-        let seed = tempfile::tempdir().expect("seed dir");
-        let seed_path = seed.path().join("readonly.bin");
-        std::fs::write(&seed_path, b"unused").expect("seed file");
-        let readonly = std::fs::File::open(&seed_path).expect("open read-only");
+        // Seed a REAL staging entry in the root, including partial content,
+        // then drive the publication path with a read-only descriptor to that
+        // same entry: the staged write fails at the OS level (EBADF) before
+        // completion, and the publication must remove the staging entry and
+        // never expose anything under a final name.
+        let stage = exchange.create_stage_file().expect("real stage");
+
+        {
+            let mut file = &stage.file;
+            file.write_all(b"par").expect("partial write");
+            file.sync_all().expect("sync partial");
+        }
+        // Release the writable descriptor, then reopen the same entry
+        // read-only so the staged write inside the publication path fails.
+        let StagedFile { name, file } = stage;
+        drop(file);
+        let stage_path = exchange.root().join(&name);
+        assert!(
+            stage_path.is_file(),
+            "the staging entry must exist before the failed write"
+        );
+        let readonly = std::fs::File::open(&stage_path).expect("open staging entry read-only");
         let stage = StagedFile {
-            name: ".stage.interrupted-tmp".to_owned(),
+            name,
             file: readonly,
         };
+
         let result = exchange.publish_staged(stage, "doc", ".json", b"content", &random_hex);
         let error = result.expect_err("a failing staged write must fail publication");
         assert!(
             matches!(error, Error::ExchangePublish { .. }),
             "expected a publish failure from the write branch: {error}"
         );
-        // No file of any name appeared in the root: the failed write never
-        // reached the link step, so nothing partial was ever visible.
+        // The staging entry was removed and no file under any final name
+        // exists: the partial staged content never became visible.
         let entries: Vec<String> = std::fs::read_dir(exchange.root())
             .expect("list root")
             .filter_map(|e| e.ok())
@@ -773,7 +789,7 @@ mod tests {
             .collect();
         assert!(
             entries.is_empty(),
-            "a failed staged write must leave no files behind: {entries:?}"
+            "the failed write must clean the staging entry and publish nothing: {entries:?}"
         );
         // The exchange still works normally afterwards.
         let published = exchange
