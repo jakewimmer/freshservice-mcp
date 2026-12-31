@@ -33,6 +33,12 @@ pub struct FreshserviceServer {
     /// Every tool definition, used to distinguish unknown names from
     /// known-but-disabled ones with an actionable rejection.
     all_defs: Vec<tools::ToolDef>,
+    /// Test-only storage transport override (see ToolContext). The shipped
+    /// binary never populates these.
+    #[doc(hidden)]
+    storage_pinned: Option<Vec<std::net::SocketAddr>>,
+    #[doc(hidden)]
+    storage_root_der: Option<Vec<u8>>,
 }
 
 impl FreshserviceServer {
@@ -46,7 +52,21 @@ impl FreshserviceServer {
             response_budget: config.response_budget(),
             registry,
             all_defs,
+            storage_pinned: None,
+            storage_root_der: None,
         }
+    }
+
+    /// Test-only transport override for attachment storage fetches. Never
+    /// reachable through CLI or environment in the shipped binary.
+    #[doc(hidden)]
+    pub fn set_storage_transport_override(
+        &mut self,
+        pinned: Vec<std::net::SocketAddr>,
+        root_der: Option<Vec<u8>>,
+    ) {
+        self.storage_pinned = Some(pinned);
+        self.storage_root_der = root_der;
     }
 
     /// Server instructions: what this server is, the resolved exchange
@@ -79,6 +99,8 @@ impl FreshserviceServer {
             exchange: &self.exchange,
             workspace: self.workspace,
             budget: self.response_budget,
+            storage_pinned: self.storage_pinned.clone(),
+            storage_root_der: self.storage_root_der.clone(),
         };
         let outcome = dispatch_tool(&ctx, name, args).await;
         let finalized = match outcome {

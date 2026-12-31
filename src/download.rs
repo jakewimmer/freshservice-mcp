@@ -51,7 +51,12 @@ impl ValidatedStorageUrl {
 }
 
 /// Apply destination policy to a metadata-supplied storage URL.
+///
+/// Raw dot-segment syntax (including encoded variants) is rejected on the raw
+/// string BEFORE URL parsing: the URL parser normalizes dot segments away,
+/// so only a pre-parse check can enforce the plan's no-dot-segments rule.
 pub fn validate_storage_url(raw: &str) -> Result<ValidatedStorageUrl, Error> {
+    reject_raw_dot_segments(raw)?;
     let url = Url::parse(raw).map_err(|_| Error::DestinationNotAllowed {
         reason: "the attachment URL did not parse".to_owned(),
     })?;
@@ -89,6 +94,33 @@ pub fn validate_storage_url(raw: &str) -> Result<ValidatedStorageUrl, Error> {
     };
     validate_object_key(key)?;
     Ok(ValidatedStorageUrl { url, host })
+}
+
+/// Reject raw dot-segment syntax on the raw URL string before any parsing.
+///
+/// The URL parser collapses `/../`, `/./`, and their percent-encoded
+/// equivalents during normalization, so a post-parse check can never see
+/// them. This check runs on the raw input, case-insensitively, and covers
+/// raw and encoded dot segments in any position.
+fn reject_raw_dot_segments(raw: &str) -> Result<(), Error> {
+    let lowered = raw.to_ascii_lowercase();
+    let forbidden = [
+        "/../", "/./", "../", "/..", "%2e%2e", "%2e/", "/%2e", "..%2f", "%2f..", "..\\", ".\\",
+        "%5c", "%2f%2e",
+    ];
+    for pattern in forbidden {
+        if lowered.contains(pattern) {
+            return Err(Error::DestinationNotAllowed {
+                reason: "the URL must not contain dot segments (raw or encoded)".to_owned(),
+            });
+        }
+    }
+    if raw.contains('\\') {
+        return Err(Error::DestinationNotAllowed {
+            reason: "the URL must not contain backslashes".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Validate the object key after the storage prefix.
@@ -211,20 +243,17 @@ fn is_public_v4(v4: std::net::Ipv4Addr) -> bool {
 
 fn is_public_v6(v6: std::net::Ipv6Addr) -> bool {
     let segments = v6.segments();
-    // Unspecified, loopback, IPv4-translated leftovers, documentation,
-    // Teredo/6to4 tunnels, NAT64, discard-only, ULA, link-local, multicast:
-    // all refused; ordinary global unicast (2000::/3 minus the special
-    // ranges) is accepted.
-    !(v6.is_unspecified()
-        || v6.is_loopback()
-        || segments[0] == 0x0064 && segments[1] == 0            // 64:ff9b::/96 NAT64
-        || segments[0] == 0x0100                                // 100::/64 discard
-        || segments[0] == 0x2001 && segments[1] == 0            // Teredo 2001::/32
-        || segments[0] == 0x2001 && segments[1] == 0x0db8       // documentation
-        || segments[0] == 0x2002                                // 6to4 2002::/16
-        || (segments[0] & 0xfe00) == 0xfc00                     // ULA fc00::/7
-        || (segments[0] & 0xffc0) == 0xfe80                     // link-local
-        || (segments[0] & 0xff00) == 0xff00) // multicast
+    // Allowlist: ordinary global unicast 2000::/3 only, minus the special
+    // ranges inside it: 2001::/23 (IANA special: Teredo, benchmarking,
+    // ORCHID) and 2001:db8::/32 (documentation). Everything else —
+    // unspecified, loopback, NAT64, discard-only, 6to4, ULA, link-local,
+    // multicast, and the reserved space outside 2000::/3 such as 4000::/1 —
+    // is refused.
+    let global_unicast = (segments[0] & 0xe000) == 0x2000;
+    let iana_special_2001 = segments[0] == 0x2001 && segments[1] < 0x0200;
+    let documentation_2001_db8 = segments[0] == 0x2001 && segments[1] == 0x0db8;
+    let sixto4 = segments[0] == 0x2002;
+    global_unicast && !iana_special_2001 && !documentation_2001_db8 && !sixto4
 }
 
 /// Resolve the storage host and classify the answers. Production path only.
@@ -269,9 +298,9 @@ pub async fn fetch_storage(
     extra_root_der: Option<&[u8]>,
 ) -> Result<Vec<u8>, Error> {
     let mut builder = crate::http::client_builder();
-    for socket in pinned {
-        builder = builder.resolve(url.host(), *socket);
-    }
+    // One resolve entry carrying the full validated answer set: the dialer
+    // uses exactly these addresses and never re-resolves.
+    builder = builder.resolve_to_addrs(url.host(), pinned);
     if let Some(root) = extra_root_der {
         let cert = reqwest::Certificate::from_der(root).map_err(|_| Error::ClientInit)?;
         builder = builder.add_root_certificate(cert);
@@ -391,6 +420,14 @@ mod tests {
             "fe80::1",
             "::ffff:10.0.0.1",
             "::1",
+            // Special-use ranges inside 2000::/3 (benchmarking, Teredo,
+            // documentation) and deprecated 6to4.
+            "2001:2::1",
+            "2001:db8::1",
+            "2001::1",
+            "2002::1",
+            // Reserved space outside 2000::/3.
+            "4000::1",
         ] {
             let addr: IpAddr = hostile.parse().unwrap();
             assert!(
@@ -402,5 +439,12 @@ mod tests {
         let mixed = [public_v4, "192.168.1.1".parse().unwrap()];
         assert!(classify_addresses(&mixed).is_err());
         assert!(classify_addresses(&[]).is_err());
+        // A real global unicast address inside 2000::/3 but outside the
+        // special ranges is accepted.
+        let global: IpAddr = "2620:0:2d0:2001::1".parse().unwrap();
+        assert_eq!(
+            classify_addresses(&[global]).expect("global unicast"),
+            vec![global]
+        );
     }
 }

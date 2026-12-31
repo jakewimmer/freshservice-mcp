@@ -123,7 +123,12 @@ async fn api_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Val
         .map(|pair| (pair.name.clone(), pair.value.clone()))
         .collect::<Vec<_>>();
     let (value, _rate_limit) = ctx.client.get_json(&segments, &query, "resource").await?;
-    Ok(value)
+    // Native JSON, with one safety redaction: signed attachment links and
+    // cloud-file references never appear in results or spill files, whatever
+    // the upstream returned. Structure is otherwise untouched.
+    let mut clean = value;
+    crate::tools::projection::strip_signed_links(&mut clean);
+    Ok(clean)
 }
 
 #[cfg(test)]

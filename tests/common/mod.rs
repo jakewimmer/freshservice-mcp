@@ -6,12 +6,21 @@
 //! and loader-required system variables are visible to the binary.
 
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use wiremock::MockServer;
+
+use freshservice_mcp::config::Config;
+use freshservice_mcp::exchange::Exchange;
+use freshservice_mcp::http::TenantClient;
+use freshservice_mcp::limits::JSON_BODY_LIMIT;
+use freshservice_mcp::server::FreshserviceServer;
+use rmcp::model::JsonObject;
+use rmcp::service::{RoleClient, RunningService};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_freshservice-mcp");
 pub const SYNTHETIC_KEY: &str = "synthetic-freshservice-key-0123456789abcdef";
@@ -305,4 +314,234 @@ async fn read_request(reader: &mut BufReader<tokio::net::TcpStream>) -> Recorded
         authorization,
         body: Vec::new(),
     }
+}
+
+// -- shared duplex MCP harness ------------------------------------------------
+
+/// A duplex in-process harness: the real FreshserviceServer behind a real
+/// rmcp client.
+pub struct ToolHarness {
+    pub client: RunningService<RoleClient, ()>,
+    pub(crate) server_task: tokio::task::JoinHandle<()>,
+}
+
+/// Spawn the harness against a wiremock base URL and an optional storage
+/// transport override (test-only; see FreshserviceServer).
+pub async fn spawn_tool_harness(
+    config: &Config,
+    api_base: reqwest::Url,
+    storage_override: Option<(std::net::SocketAddr, Vec<u8>)>,
+) -> ToolHarness {
+    let (client_transport, server_transport) = tokio::io::duplex(64 * 1024);
+    let exchange = Exchange::open(config).expect("exchange opens");
+    let tenant = TenantClient::new_for_testing(
+        api_base,
+        "synthetic-key",
+        Duration::from_secs(5),
+        JSON_BODY_LIMIT,
+    )
+    .expect("client builds");
+    let mut server = FreshserviceServer::new(tenant, exchange, config);
+    if let Some((pinned, root)) = storage_override {
+        server.set_storage_transport_override(vec![pinned], Some(root));
+    }
+    let server_task = tokio::spawn(async move {
+        freshservice_mcp::server::serve_over(server, server_transport)
+            .await
+            .expect("server serves cleanly");
+    });
+    let client = rmcp::service::serve_client((), client_transport)
+        .await
+        .expect("client serves");
+    ToolHarness {
+        client,
+        server_task,
+    }
+}
+
+impl ToolHarness {
+    pub async fn list_tools(&self) -> Vec<String> {
+        self.client
+            .list_tools(None)
+            .await
+            .expect("tools/list succeeds")
+            .tools
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect()
+    }
+
+    /// Call one tool. Sanitized tool failures (isError) return Err(message).
+    pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        let params = rmcp::model::CallToolRequestParams::new(name.to_owned()).with_arguments(
+            arguments
+                .as_object()
+                .cloned()
+                .map(JsonObject::from_iter)
+                .unwrap_or_default(),
+        );
+        let result = self
+            .client
+            .call_tool(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        let text = result
+            .content
+            .first()
+            .map(|block| block.as_text().map(|t| t.text.clone()))
+            .unwrap_or(None);
+        if result.is_error == Some(true) {
+            return Err(text.expect("error text"));
+        }
+        Ok(serde_json::from_str(&text.expect("text content")).expect("tool result is JSON"))
+    }
+
+    pub async fn shutdown(self) {
+        drop(self.client);
+        tokio::time::timeout(Duration::from_secs(5), self.server_task)
+            .await
+            .expect("server shuts down promptly")
+            .expect("server task did not panic");
+    }
+}
+
+// -- controlled TLS peer ------------------------------------------------------
+
+use rcgen::CertificateParams as RcgenParams;
+use rustls::pki_types::{CertificateDer as TlsCertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::net::TcpListener as AsyncTcpListener;
+use tokio_rustls::TlsAcceptor;
+
+/// A request recorded by the controlled TLS peer.
+#[derive(Debug, Clone)]
+pub struct TlsRequest {
+    pub path: String,
+    pub authorization_present: bool,
+}
+
+/// A controlled TLS peer presenting the given certificate.
+pub struct TlsPeer {
+    pub addr: std::net::SocketAddr,
+    pub recorded: Arc<Mutex<Option<TlsRequest>>>,
+}
+
+/// Generate a certificate chain: a self-signed CA plus a leaf for `hostname`.
+/// Returns (CA DER, leaf key DER, leaf DER).
+pub fn generate_chain(
+    hostname: &str,
+) -> (
+    TlsCertificateDer<'static>,
+    Vec<u8>,
+    TlsCertificateDer<'static>,
+) {
+    let ca_key = rcgen::KeyPair::generate().expect("ca key");
+    let mut ca_params = RcgenParams::new(vec![hostname.to_owned()]).expect("ca params");
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+
+    let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
+    let leaf_params = RcgenParams::new(vec![hostname.to_owned()]).expect("leaf params");
+    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+    let leaf_cert = leaf_params
+        .signed_by(&leaf_key, &issuer)
+        .expect("leaf cert");
+
+    (
+        TlsCertificateDer::from(ca_cert.der().to_vec()),
+        leaf_key.serialize_der(),
+        TlsCertificateDer::from(leaf_cert.der().to_vec()),
+    )
+}
+
+/// Sign an additional leaf for `hostname` with the same CA inputs.
+pub fn generate_leaf_with_ca(
+    ca_params: &RcgenParams,
+    ca_key: &rcgen::KeyPair,
+    hostname: &str,
+) -> (Vec<u8>, TlsCertificateDer<'static>) {
+    let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
+    let leaf_params = RcgenParams::new(vec![hostname.to_owned()]).expect("leaf params");
+    let issuer = rcgen::Issuer::from_params(ca_params, ca_key);
+    let leaf_cert = leaf_params
+        .signed_by(&leaf_key, &issuer)
+        .expect("leaf cert");
+    (
+        leaf_key.serialize_der(),
+        TlsCertificateDer::from(leaf_cert.der().to_vec()),
+    )
+}
+
+/// Start a TLS peer that records the first request and responds with the
+/// scripted bytes. Returns the peer plus its task handle so tests can observe
+/// the lifecycle (e.g. a rejected handshake).
+pub async fn spawn_tls_peer(
+    _ca_der: &TlsCertificateDer<'static>,
+    leaf_key_der: Vec<u8>,
+    leaf_cert_der: TlsCertificateDer<'static>,
+    script: Vec<u8>,
+) -> (TlsPeer, tokio::task::JoinHandle<()>) {
+    #[allow(deprecated)] // rustls ServerConfig::builder is the simple default-provider path
+    let listener = AsyncTcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let certs = vec![leaf_cert_der];
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key_der));
+    #[allow(deprecated)]
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("server config");
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let recorded = Arc::new(Mutex::new(None));
+    let shared = Arc::clone(&recorded);
+    let handle = tokio::spawn(async move {
+        let result = listener.accept().await;
+        let (stream, _) = match result {
+            Ok(accepted) => accepted,
+            Err(_) => return,
+        };
+        let mut tls = match acceptor.accept(stream).await {
+            Ok(tls) => tls,
+            // A rejected handshake (hostname mismatch on the client side
+            // manifests as the client abandoning the connection) ends the
+            // peer task cleanly.
+            Err(_) => return,
+        };
+        let mut head = Vec::new();
+        let mut buffer = [0u8; 1024];
+        loop {
+            let read = match tls.read(&mut buffer).await {
+                Ok(read) => read,
+                Err(_) => return,
+            };
+            if read == 0 {
+                break;
+            }
+            head.extend_from_slice(&buffer[..read]);
+            if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&head).into_owned();
+        let mut lines = text.split("\r\n");
+        let request_line = lines.next().unwrap_or_default();
+        let path = request_line
+            .split(' ')
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+        let authorization_present =
+            lines.any(|line| line.to_ascii_lowercase().starts_with("authorization:"));
+        *shared.lock().expect("record lock") = Some(TlsRequest {
+            path,
+            authorization_present,
+        });
+        if tls.write_all(&script).await.is_err() {
+            return;
+        }
+        let _ = tls.flush().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    (TlsPeer { addr, recorded }, handle)
 }

@@ -34,6 +34,45 @@ pub struct ToolContext<'a> {
     pub workspace: Option<u32>,
     /// Measured serialized CallToolResult byte budget.
     pub budget: usize,
+    /// Test-only transport override for attachment storage fetches: pinned
+    /// sockets for the validated host plus an optional extra root
+    /// certificate (a test CA). The shipped binary never populates these;
+    /// production uses download_storage with classified DNS answers.
+    #[doc(hidden)]
+    pub storage_pinned: Option<Vec<std::net::SocketAddr>>,
+    #[doc(hidden)]
+    pub storage_root_der: Option<Vec<u8>>,
+}
+
+impl ToolContext<'_> {
+    /// Fetch bytes from an already-validated storage URL. Production uses
+    /// the classified-DNS path; tests may pin sockets and inject a CA.
+    pub(crate) async fn fetch_storage_bytes(
+        &self,
+        validated: crate::download::ValidatedStorageUrl,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, Error> {
+        match (&self.storage_pinned, self.storage_root_der.as_deref()) {
+            (Some(pinned), root) => {
+                crate::download::fetch_storage(
+                    validated,
+                    pinned,
+                    crate::limits::OPERATION_DEADLINE,
+                    max_bytes,
+                    root,
+                )
+                .await
+            }
+            _ => {
+                crate::download::download_storage(
+                    validated,
+                    crate::limits::OPERATION_DEADLINE,
+                    max_bytes,
+                )
+                .await
+            }
+        }
+    }
 }
 
 /// One registered tool: static metadata plus its JSON Schema.
@@ -184,9 +223,15 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), 9);
-        // Every registered read tool is annotated read-only.
+        // Read tools are annotated read-only; the disk-writing download tool
+        // is not (additive side effect, never destructive).
         for def in &all {
-            assert!(def.read_only, "{} must be read-only in R2", def.name);
+            if def.name == "ticket_attachment_download" {
+                assert!(!def.read_only, "download writes local files");
+                assert!(!def.destructive, "download is additive, not destructive");
+            } else {
+                assert!(def.read_only, "{} must be read-only in R2", def.name);
+            }
         }
     }
 

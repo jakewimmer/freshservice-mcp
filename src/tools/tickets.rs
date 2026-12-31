@@ -145,15 +145,18 @@ pub fn tool_defs() -> Vec<ToolDef> {
             name: "ticket_attachment_download",
             category: crate::config::Category::Tickets,
             description: "Download one attachment of a ticket (or of one of its conversations) after \
-                 verifying the attachment belongs to the named ticket. Output is written to \
-                 a file in the exchange directory by default (returns the absolute path); \
-                 inline base64 is available on request only when it fits the response \
-                 budget. Tenant attachments are fetched over the documented authenticated \
-                 route; conversation attachments use their verified storage URL. Only the \
-                 documented storage destination (s3.amazonaws.com under the \
-                 cdn.freshgenie.com helpdesk attachments prefix, https, port 443) is \
-                 accepted, and no credentials ever leave the tenant origin.",
-            read_only: true,
+                 verifying the attachment belongs to the named ticket. Reads tenant data but \
+                 writes locally: output is written to a file in the exchange directory by \
+                 default (returns the absolute path), so this tool is annotated as not \
+                 read-only; inline base64 is available on request only when it fits the \
+                 response budget. Ticket attachments are fetched over the documented \
+                 authenticated tenant route (a redirect is validated against the strict \
+                 storage policy and re-requested without credentials); conversation \
+                 attachments use their verified metadata storage URL. Only the documented \
+                 storage destination (s3.amazonaws.com under the cdn.freshgenie.com helpdesk \
+                 attachments prefix, https, port 443) is accepted, and no credentials ever \
+                 leave the tenant origin.",
+            read_only: false,
             destructive: false,
             idempotent: true,
             open_world: true,
@@ -633,7 +636,7 @@ async fn resolve_attachment(
                     {
                         continue;
                     }
-                    if let Some(found) = find_attachment(conversation, attachment_id) {
+                    if let Some(found) = find_attachment(conversation, attachment_id, true) {
                         return Ok(found);
                     }
                     return Err(Error::NotFound { kind: "attachment" });
@@ -664,14 +667,22 @@ async fn resolve_attachment(
             let ticket = value.get("ticket").ok_or(Error::Schema {
                 detail: "ticket response did not carry a ticket object".to_owned(),
             })?;
-            find_attachment(ticket, attachment_id).ok_or(Error::NotFound { kind: "attachment" })
+            find_attachment(ticket, attachment_id, false)
+                .ok_or(Error::NotFound { kind: "attachment" })
         }
     }
 }
 
 /// Find one attachment inside an object's attachments arrays, verifying its
-/// parent linkage happened upstream.
-fn find_attachment(record: &Value, attachment_id: u64) -> Option<ResolvedAttachment> {
+/// parent linkage happened upstream. Ticket-level attachments always come
+/// back as tenant-route sources (the documented authenticated download route
+/// is preferred for ticket files); only conversation attachments carry a
+/// metadata storage URL.
+fn find_attachment(
+    record: &Value,
+    attachment_id: u64,
+    conversation_scoped: bool,
+) -> Option<ResolvedAttachment> {
     for key in ["attachments", "ticket_attachments"] {
         let Some(items) = record.get(key).and_then(Value::as_array) else {
             continue;
@@ -690,9 +701,17 @@ fn find_attachment(record: &Value, attachment_id: u64) -> Option<ResolvedAttachm
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             let size = item.get("size").and_then(Value::as_i64);
-            let source = match item.get("attachment_url").and_then(Value::as_str) {
-                Some(url) => BytesSource::StorageUrl(url.to_owned()),
-                None => BytesSource::TenantRoute(attachment_id),
+            let source = if conversation_scoped {
+                match item.get("attachment_url").and_then(Value::as_str) {
+                    Some(url) => BytesSource::StorageUrl(url.to_owned()),
+                    None => BytesSource::TenantRoute(attachment_id),
+                }
+            } else {
+                // Ticket files: the documented tenant route is preferred even
+                // when metadata carries a storage URL; a redirect from that
+                // route is validated manually before any credential-free
+                // storage re-request.
+                BytesSource::TenantRoute(attachment_id)
             };
             return Some(ResolvedAttachment {
                 name,
@@ -728,6 +747,28 @@ async fn attachment_download(
     )
     .await?;
 
+    // Inline base64 carries a 4/3 size overhead; refuse BEFORE any byte
+    // fetch when the verified metadata size already shows the encoded output
+    // would exceed the response budget.
+    let inline_metadata_refusal = |size: i64| {
+        let encoded_size = (size as usize).div_ceil(3) * 4;
+        (encoded_size > ctx.budget).then(|| {
+            Error::InvalidParameter {
+                name: "mode",
+                reason: format!(
+                    "inline output needs about {encoded_size} bytes and would exceed the response budget ({}); use mode \"file\"",
+                    ctx.budget
+                ),
+            }
+        })
+    };
+    if mode == "inline"
+        && let Some(size) = resolved.size
+        && let Some(error) = inline_metadata_refusal(size)
+    {
+        return Err(error);
+    }
+
     // Fetch the bytes through the classified source.
     let bytes = match resolved.source {
         BytesSource::TenantRoute(attachment_id) => {
@@ -747,12 +788,8 @@ async fn attachment_download(
                     status: fetch.status,
                 })?;
                 let validated = crate::download::validate_storage_url(&location)?;
-                crate::download::download_storage(
-                    validated,
-                    crate::limits::OPERATION_DEADLINE,
-                    crate::limits::BINARY_AGGREGATE_LIMIT,
-                )
-                .await?
+                ctx.fetch_storage_bytes(validated, crate::limits::BINARY_AGGREGATE_LIMIT)
+                    .await?
             } else {
                 return Err(Error::Upstream {
                     status: fetch.status,
@@ -761,12 +798,8 @@ async fn attachment_download(
         }
         BytesSource::StorageUrl(url) => {
             let validated = crate::download::validate_storage_url(&url)?;
-            crate::download::download_storage(
-                validated,
-                crate::limits::OPERATION_DEADLINE,
-                crate::limits::BINARY_AGGREGATE_LIMIT,
-            )
-            .await?
+            ctx.fetch_storage_bytes(validated, crate::limits::BINARY_AGGREGATE_LIMIT)
+                .await?
         }
     };
 
@@ -789,8 +822,7 @@ async fn attachment_download(
             }))
         }
         _ => {
-            // Inline base64 carries a 4/3 size overhead; refuse early with
-            // actionable guidance rather than spilling encoded bytes to disk.
+            // Unknown metadata size: the post-fetch bound applies.
             let encoded_size = bytes.len().div_ceil(3) * 4;
             if encoded_size > ctx.budget {
                 return Err(Error::InvalidParameter {
@@ -886,6 +918,8 @@ mod tests {
             exchange,
             workspace,
             budget: 1_000,
+            storage_pinned: None,
+            storage_root_der: None,
         }
     }
 

@@ -258,6 +258,11 @@ async fn ticket_detail_strips_bodies_unless_requested() {
         .expect("get with description succeeds");
     assert_eq!(kept["ticket"]["description_text"], json!("body"));
 
+    assert_request_journal(
+        &server,
+        &[("GET", "/api/v2/tickets/11"), ("GET", "/api/v2/tickets/11")],
+    )
+    .await;
     harness.shutdown().await;
 }
 
@@ -472,6 +477,25 @@ async fn lookup_routes_hit_documented_paths() {
         .expect("catalog detail");
     assert_eq!(item["service_item"]["delivery_time"], json!(3));
 
+    // The complete ordered journal of every lookup above.
+    assert_request_journal(
+        &server,
+        &[
+            ("GET", "/api/v2/ticket_form_fields"),
+            ("GET", "/api/v2/tickets/11/conversations"),
+            ("GET", "/api/v2/tickets/11/requested_items"),
+            ("GET", "/api/v2/tickets/11/tasks"),
+            ("GET", "/api/v2/tickets/11/tasks/31"),
+            ("GET", "/api/v2/requesters/5"),
+            ("GET", "/api/v2/agents"),
+            ("GET", "/api/v2/groups"),
+            ("GET", "/api/v2/workspaces"),
+            ("GET", "/api/v2/service_catalog/items"),
+            ("GET", "/api/v2/service_catalog/items/8"),
+        ],
+    )
+    .await;
+
     harness.shutdown().await;
 }
 
@@ -554,6 +578,62 @@ async fn upstream_failures_surface_as_sanitized_tool_errors() {
     assert!(
         validation.contains("workspace_id") && validation.contains("invalid_value"),
         "field-level detail is surfaced: {validation}"
+    );
+    assert_request_journal(
+        &server,
+        &[("GET", "/api/v2/tickets/404"), ("GET", "/api/v2/tickets")],
+    )
+    .await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn api_read_strips_signed_links_from_native_json() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/tickets/11"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ticket": {
+                "id": 11,
+                "subject": "Native",
+                "attachments": [
+                    {"id": 3, "name": "a.png",
+                     "attachment_url": "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/1/a.png?X-Amz-Signature=zz"}
+                ],
+                "conversation": {
+                    "cloud_files": [{"url": "https://cloud/x"}],
+                    "attachments": [{"id": 4, "attachment_url": "https://s3.amazonaws.com/signed2"}]
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let base: reqwest::Url = format!("{}/api/v2", server.uri()).parse().unwrap();
+    let harness = spawn(harness_config(), base).await;
+    let output = harness
+        .call("api_read", args(json!({"path": "tickets/11"})))
+        .await
+        .expect("api_read succeeds");
+    // Native structure intact, signed links gone everywhere.
+    assert_eq!(output["ticket"]["subject"], json!("Native"));
+    assert_eq!(output["ticket"]["attachments"][0]["name"], json!("a.png"));
+    assert!(
+        output["ticket"]["attachments"][0]
+            .get("attachment_url")
+            .is_none(),
+        "signed link must be redacted: {output}"
+    );
+    assert!(
+        output["ticket"]["conversation"]
+            .get("cloud_files")
+            .is_none()
+    );
+    let serialized = serde_json::to_string(&output).expect("serialize");
+    assert!(
+        !serialized.contains("s3.amazonaws.com") && !serialized.contains("X-Amz-Signature"),
+        "no signed URL fragments may survive: {serialized}"
     );
     harness.shutdown().await;
 }

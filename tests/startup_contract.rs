@@ -177,12 +177,17 @@ async fn valid_startup_serves_and_exits_cleanly_on_eof() {
         "the startup selection advertises exactly its read tools: {listing}"
     );
     for tool in tools {
-        assert_eq!(
-            tool["annotations"]["readOnlyHint"],
-            json!(true),
-            "R2 read tools must be annotated read-only: {tool}"
-        );
         assert!(tool["inputSchema"].is_object(), "{tool}");
+        let read_only = tool["annotations"]["readOnlyHint"].as_bool().expect("hint");
+        if tool["name"] == json!("ticket_attachment_download") {
+            assert!(!read_only, "disk output must not claim read-only: {tool}");
+        } else {
+            assert_eq!(
+                tool["annotations"]["readOnlyHint"],
+                json!(true),
+                "pure read tools must be annotated read-only: {tool}"
+            );
+        }
     }
 
     process.close_stdin();
