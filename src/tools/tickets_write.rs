@@ -466,16 +466,14 @@ where
         });
     }
     // Preflight: construct and measure a worst-case compact receipt (every
-    // item with a bounded unknown-outcome reason) to verify it fits the
-    // budget before any dispatch. The compact receipt carries only index,
-    // ticket_id, and outcome label — 25 items × ~80 bytes ≈ 2 KB, well
-    // within the 16,384 minimum — but the preflight proves it.
+    // item with a bounded unknown-outcome reason and a maximum-length ID) to
+    // verify it fits the budget before any dispatch.
     let worst_case: Vec<BatchReceipt> = items
         .iter()
         .enumerate()
         .map(|(index, _)| BatchReceipt {
             index,
-            ticket_id: 0,
+            ticket_id: crate::limits::MAX_ID,
             outcome: BatchOutcome::Unknown {
                 reason: "w".repeat(crate::limits::MAX_SANITIZED_TEXT),
             },

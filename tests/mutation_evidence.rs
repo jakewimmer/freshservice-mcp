@@ -898,3 +898,135 @@ async fn oversized_mutation_result_never_becomes_retryable_error() {
     );
     harness.shutdown().await;
 }
+
+// -- batch-level processed-but-response-lost (R3-F08/TS-04) ------------------
+
+#[tokio::test]
+async fn batch_first_write_processed_then_disconnected_yields_unknown_and_not_attempted() {
+    // A two-item batch where the first PUT is accepted by the server but the
+    // connection drops before the response: the first item must be Unknown,
+    // the second NotAttempted, and no replay may occur.
+    let journal = common::RawJournal::start(common::ResponseScript::Abort);
+    let api_base: reqwest::Url = format!("http://{}/api/v2", journal.addr).parse().unwrap();
+    let config = Config::from_sources(
+        Some("synthetic-tenant.freshservice.com"),
+        Some("synthetic-key"),
+        Some("tickets"),
+        None,
+        None,
+        None,
+    )
+    .expect("config");
+    let exchange = freshservice_mcp::exchange::Exchange::open(&config).expect("exchange");
+    let tenant = freshservice_mcp::http::TenantClient::new_for_testing(
+        api_base,
+        "synthetic-key",
+        Duration::from_secs(5),
+        freshservice_mcp::limits::JSON_BODY_LIMIT,
+    )
+    .expect("client");
+    let mcp = freshservice_mcp::server::FreshserviceServer::new(tenant, exchange, &config);
+    let (client_transport, server_transport) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        let _ = freshservice_mcp::server::serve_over(mcp, server_transport).await;
+    });
+    let client = rmcp::service::serve_client((), client_transport)
+        .await
+        .expect("client serves");
+    let harness = ToolHarness {
+        client,
+        server_task,
+    };
+    let output = harness
+        .call_tool(
+            "ticket_write",
+            json!({
+                "action": "batch_update",
+                "tickets": [
+                    {"ticket_id": 1, "fields": {"status": 4}},
+                    {"ticket_id": 2, "fields": {"status": 4}}
+                ]
+            }),
+        )
+        .await
+        .expect("batch returns receipts despite disconnect");
+    let items = output["items"].as_array().expect("receipts");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["outcome"]["outcome"], json!("unknown"));
+    assert_eq!(items[1]["outcome"]["outcome"], json!("not_attempted"));
+    // No replay: exactly one PUT on the wire.
+    let request = journal.request().await;
+    assert_eq!(request.method, "PUT");
+    assert_eq!(request.path, "/api/v2/tickets/1");
+    harness.shutdown().await;
+}
+
+// -- 25-item worst-case receipt at minimum budget (R3-F01) -------------------
+
+#[tokio::test]
+async fn batch_worst_case_receipt_at_minimum_budget_preserves_all_items() {
+    // 25 items, each rejected with large field-level details, at the minimum
+    // budget: the receipt must carry every index, ticket_id and outcome,
+    // dropping details only if necessary.
+    let server = MockServer::start().await;
+    let big_error = "e".repeat(200);
+    for id in 1..=25 {
+        Mock::given(method("PUT"))
+            .and(path(format!("/api/v2/tickets/{id}")))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "description": "Validation failed",
+                "errors": (0..8).map(|i| json!({
+                    "field": format!("field_{i}"),
+                    "message": big_error,
+                    "code": "invalid_value"
+                })).collect::<Vec<_>>()
+            })))
+            .mount(&server)
+            .await;
+    }
+    let base: reqwest::Url = format!("{}/api/v2", server.uri()).parse().unwrap();
+    let min_budget_config = Config::from_sources(
+        Some("synthetic-tenant.freshservice.com"),
+        Some("synthetic-key"),
+        Some("tickets"),
+        None,
+        None,
+        Some("16384"),
+    )
+    .expect("minimum budget config");
+    let harness = common::spawn_tool_harness(&min_budget_config, base, None).await;
+    let tickets: Vec<Value> = (1..=25)
+        .map(|id| json!({"ticket_id": id, "fields": {"status": 4}}))
+        .collect();
+    let output = harness
+        .call_tool(
+            "ticket_write",
+            json!({"action": "batch_update", "tickets": tickets}),
+        )
+        .await
+        .expect("batch returns receipts despite all rejections");
+    let items = output["items"].as_array().expect("receipts");
+    // Every item must have a receipt with its index, ticket_id and outcome.
+    assert_eq!(items.len(), 25, "all 25 item statuses preserved");
+    for (index, item) in items.iter().enumerate() {
+        assert_eq!(item["index"], json!(index), "item {index} index");
+        assert_eq!(
+            item["ticket_id"],
+            json!(index + 1),
+            "item {index} ticket_id"
+        );
+        assert_eq!(
+            item["outcome"]["outcome"],
+            json!("rejected"),
+            "item {index} outcome"
+        );
+    }
+    // The result itself must fit the budget (compact receipt selected).
+    let serialized = serde_json::to_string(&output).expect("serialize");
+    assert!(
+        serialized.len() <= 16384,
+        "compact receipt must fit the minimum budget: {} bytes",
+        serialized.len()
+    );
+    harness.shutdown().await;
+}
