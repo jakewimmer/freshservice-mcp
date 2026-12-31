@@ -510,52 +510,53 @@ pub async fn spawn_tls_peer(
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::clone(&recorded);
     let handle = tokio::spawn(async move {
-        let result = listener.accept().await;
-        let (stream, _) = match result {
-            Ok(accepted) => accepted,
-            Err(_) => return,
-        };
-        let mut tls = match acceptor.accept(stream).await {
-            Ok(tls) => tls,
-            // A rejected handshake (hostname mismatch on the client side
-            // manifests as the client abandoning the connection) ends the
-            // peer task cleanly.
-            Err(_) => return,
-        };
-        let mut head = Vec::new();
-        let mut buffer = [0u8; 1024];
-        loop {
-            let read = match tls.read(&mut buffer).await {
-                Ok(read) => read,
+        // Serve up to 8 sequential connections so tests can observe both
+        // positive fetches and the absence of fetches across many calls.
+        for _ in 0..8 {
+            let (stream, _) = match listener.accept().await {
+                Ok(accepted) => accepted,
                 Err(_) => return,
             };
-            if read == 0 {
-                break;
+            let mut tls = match acceptor.accept(stream).await {
+                Ok(tls) => tls,
+                // A rejected handshake (the client abandoning a connection
+                // whose certificate identity failed) ends this connection
+                // attempt; the peer keeps serving later connections only in
+                // the accept loop below — after an identity failure there is
+                // nothing more to serve.
+                Err(_) => return,
+            };
+            let mut head = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while let Ok(read) = tls.read(&mut buffer).await {
+                if read == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buffer[..read]);
+                if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
             }
-            head.extend_from_slice(&buffer[..read]);
-            if head.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
+            let text = String::from_utf8_lossy(&head).into_owned();
+            let mut lines = text.split("\r\n");
+            let request_line = lines.next().unwrap_or_default();
+            let path = request_line
+                .split(' ')
+                .nth(1)
+                .unwrap_or_default()
+                .to_owned();
+            let authorization_present =
+                lines.any(|line| line.to_ascii_lowercase().starts_with("authorization:"));
+            shared.lock().expect("record lock").push(TlsRequest {
+                path,
+                authorization_present,
+            });
+            if tls.write_all(&script).await.is_err() {
+                return;
             }
+            let _ = tls.flush().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let text = String::from_utf8_lossy(&head).into_owned();
-        let mut lines = text.split("\r\n");
-        let request_line = lines.next().unwrap_or_default();
-        let path = request_line
-            .split(' ')
-            .nth(1)
-            .unwrap_or_default()
-            .to_owned();
-        let authorization_present =
-            lines.any(|line| line.to_ascii_lowercase().starts_with("authorization:"));
-        shared.lock().expect("record lock").push(TlsRequest {
-            path,
-            authorization_present,
-        });
-        if tls.write_all(&script).await.is_err() {
-            return;
-        }
-        let _ = tls.flush().await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
     });
     (TlsPeer { addr, recorded }, handle)
 }

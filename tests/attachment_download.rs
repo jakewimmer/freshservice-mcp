@@ -61,11 +61,11 @@ async fn pinned_storage_fetch_reaches_the_controlled_peer_without_credentials() 
         !requests[0].authorization_present,
         "storage requests must never carry tenant credentials"
     );
-    // The peer served the request and completed cleanly.
-    tokio::time::timeout(Duration::from_secs(5), peer_task)
-        .await
-        .expect("peer task completes")
-        .expect("peer task did not panic");
+    // The peer served the request; it keeps accepting by design, so the
+    // test aborts it after the observations.
+    let requests = peer.requests();
+    assert_eq!(requests.len(), 1);
+    peer_task.abort();
 }
 
 #[tokio::test]
@@ -91,10 +91,7 @@ async fn tls_peer_identity_is_verified_against_the_original_hostname() {
     .await
     .expect("the matching-name leaf must be accepted");
     assert_eq!(bytes, body);
-    tokio::time::timeout(Duration::from_secs(5), good_task)
-        .await
-        .expect("peer task completes")
-        .expect("peer task did not panic");
+    good_task.abort();
 
     // Negative: a leaf for another hostname signed by the SAME CA.
     let (bad_key, bad_cert) = generate_leaf_with_ca(&ca_params, &ca_key, "wrong.example.com");

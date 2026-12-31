@@ -98,7 +98,7 @@ pub fn finalize_write(
 
 /// Serialize one JSON value into the exact wire shape of a successful tool
 /// result and measure the complete serialized `CallToolResult`.
-fn measured_result(value: &Value) -> Result<(CallToolResult, usize), Error> {
+pub(crate) fn measured_result(value: &Value) -> Result<(CallToolResult, usize), Error> {
     let text = serde_json::to_string(value).map_err(|_| Error::Schema {
         detail: "the tool result could not be serialized".to_owned(),
     })?;

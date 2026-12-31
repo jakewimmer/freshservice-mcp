@@ -749,24 +749,31 @@ async fn attachment_download(
 
     // Inline base64 carries a 4/3 size overhead; refuse BEFORE any byte
     // fetch when the verified metadata size already shows the encoded output
-    // would exceed the response budget.
-    let inline_metadata_refusal = |size: i64| {
-        let encoded_size = (size as usize).div_ceil(3) * 4;
-        (encoded_size > ctx.budget).then(|| {
-            Error::InvalidParameter {
-                name: "mode",
-                reason: format!(
-                    "inline output needs about {encoded_size} bytes and would exceed the response budget ({}); use mode \"file\"",
-                    ctx.budget
-                ),
-            }
-        })
-    };
+    // would exceed the response budget. Metadata sizes are untrusted:
+    // negative values are malformed (fail closed) and huge values are
+    // handled with checked arithmetic instead of wrapping.
     if mode == "inline"
         && let Some(size) = resolved.size
-        && let Some(error) = inline_metadata_refusal(size)
     {
-        return Err(error);
+        let refused = match usize::try_from(size) {
+            Err(_) => Some("the attachment metadata carries a negative size".to_owned()),
+            Ok(size) => match size.div_ceil(3).checked_mul(4) {
+                Some(encoded_size) if encoded_size > ctx.budget => Some(format!(
+                    "inline output needs about {encoded_size} bytes and would exceed the response budget ({}); use mode \"file\"",
+                    ctx.budget
+                )),
+                Some(_) => None,
+                None => {
+                    Some("the attachment metadata size overflows the inline estimate".to_owned())
+                }
+            },
+        };
+        if let Some(reason) = refused {
+            return Err(Error::InvalidParameter {
+                name: "mode",
+                reason,
+            });
+        }
     }
 
     // Fetch the bytes through the classified source.
@@ -822,18 +829,10 @@ async fn attachment_download(
             }))
         }
         _ => {
-            // Unknown metadata size: the post-fetch bound applies.
-            let encoded_size = bytes.len().div_ceil(3) * 4;
-            if encoded_size > ctx.budget {
-                return Err(Error::InvalidParameter {
-                    name: "mode",
-                    reason: format!(
-                        "inline output needs about {encoded_size} bytes and would exceed the response budget ({}); use mode \"file\"",
-                        ctx.budget
-                    ),
-                });
-            }
-            Ok(serde_json::json!({
+            // Measure the COMPLETE serialized inline result (the same shape
+            // the server would send): an inline answer is only returned when
+            // the full result fits the budget, never spilled.
+            let inline = serde_json::json!({
                 "mode": "inline",
                 "ticket_id": params.ticket_id,
                 "attachment_id": params.attachment_id,
@@ -841,7 +840,22 @@ async fn attachment_download(
                 "content_type": resolved.content_type,
                 "byte_size": bytes.len(),
                 "content_base64": B64.encode(bytes),
-            }))
+            });
+            let (_, measured) =
+                crate::result_budget::measured_result(&inline).map_err(|error| match error {
+                    Error::Schema { detail } => Error::Schema { detail },
+                    other => other,
+                })?;
+            if measured > ctx.budget {
+                return Err(Error::InvalidParameter {
+                    name: "mode",
+                    reason: format!(
+                        "inline output serializes to {measured} bytes and would exceed the response budget ({}); use mode \"file\"",
+                        ctx.budget
+                    ),
+                });
+            }
+            Ok(inline)
         }
     }
 }
