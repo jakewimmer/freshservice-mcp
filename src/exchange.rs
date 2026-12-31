@@ -25,15 +25,17 @@
 //!
 //! Staging-name mutation differs **by platform**. On Linux the publish links
 //! the held staging descriptor through `/proc/self/fd` with
-//! `AT_SYMLINK_FOLLOW`, so the published inode is the staged one; if a
-//! mutator replaces the staging name, the held inode becomes deleted and the
-//! kernel refuses the link, so publication fails closed instead of
-//! publishing planted content. On other Unix targets the staging name is
-//! re-resolved at link time; there, a mutator able to replace the staging
-//! name could substitute published content, so those platforms must only be
-//! used where the exchange root is protected from third-party writers. The
-//! staged file is always removed by name after publication; on Linux the
-//! publication itself never depended on that name.
+//! `AT_SYMLINK_FOLLOW`, so the published inode is the staged one (identity,
+//! not immunity: a writer who can open that same inode could still mutate its
+//! content); if a mutator replaces the staging name — removing the last link
+//! — the held inode becomes deleted and the kernel refuses the link, so
+//! publication fails closed instead of publishing planted content. On other
+//! Unix targets the staging name is re-resolved at link time; there, a
+//! mutator able to replace the staging name could substitute published
+//! content, so those platforms must only be used where the exchange root is
+//! protected from third-party writers. The staged file is always removed by
+//! name after publication; on Linux the publication itself never depended on
+//! that name.
 
 use std::fs::File;
 use std::io::Write as _;
@@ -170,6 +172,22 @@ impl Exchange {
         // (fails if the target exists) and unlink the stage name. The final
         // name appears atomically with the complete content.
         let stage = self.create_stage_file()?;
+        self.publish_staged(stage, stem, extension, bytes, namer)
+    }
+
+    /// Publish an already-staged file: write, publish under a unique final
+    /// name, and clean the stage name regardless of outcome. The final name
+    /// only ever appears through the no-clobber link after the complete
+    /// write, so a failed or interrupted staged write can never expose a
+    /// partial file.
+    fn publish_staged(
+        &self,
+        stage: StagedFile,
+        stem: &str,
+        extension: &str,
+        bytes: &[u8],
+        namer: &dyn Fn() -> String,
+    ) -> Result<PublishedFile, Error> {
         let publish_result = self.write_and_publish(&stage, stem, extension, bytes, namer);
         // Remove the stage name regardless of outcome.
         self.remove_stage(&stage.name);
@@ -692,6 +710,12 @@ mod tests {
             matches!(collision, Err(StageError::Exists)),
             "re-creating a staging name must collide: {collision:?}"
         );
+        // The existing staging entry is untouched by the failed create.
+        let staged_bytes = std::fs::read(exchange.root().join(&first.name)).expect("read stage");
+        assert_eq!(
+            staged_bytes, b"first",
+            "the first staged content must be intact"
+        );
         drop(first);
         // And the published path reuses the same exclusivity.
         let file = exchange.publish_bytes("doc.txt", b"body").expect("publish");
@@ -718,6 +742,44 @@ mod tests {
             entries.is_empty(),
             "a failed publication must leave no files behind: {entries:?}"
         );
+    }
+
+    #[test]
+    fn failed_staged_write_never_exposes_a_final_file() {
+        let exchange = private_exchange();
+        // Drive the publication path with a staged file whose write fails
+        // before completion: the descriptor is opened read-only, so the very
+        // first write fails at the OS level (EBADF). No link is ever reached.
+        let seed = tempfile::tempdir().expect("seed dir");
+        let seed_path = seed.path().join("readonly.bin");
+        std::fs::write(&seed_path, b"unused").expect("seed file");
+        let readonly = std::fs::File::open(&seed_path).expect("open read-only");
+        let stage = StagedFile {
+            name: ".stage.interrupted-tmp".to_owned(),
+            file: readonly,
+        };
+        let result = exchange.publish_staged(stage, "doc", ".json", b"content", &random_hex);
+        let error = result.expect_err("a failing staged write must fail publication");
+        assert!(
+            matches!(error, Error::ExchangePublish { .. }),
+            "expected a publish failure from the write branch: {error}"
+        );
+        // No file of any name appeared in the root: the failed write never
+        // reached the link step, so nothing partial was ever visible.
+        let entries: Vec<String> = std::fs::read_dir(exchange.root())
+            .expect("list root")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "a failed staged write must leave no files behind: {entries:?}"
+        );
+        // The exchange still works normally afterwards.
+        let published = exchange
+            .publish_bytes("after.bin", b"fine")
+            .expect("publish after failure");
+        assert!(published.absolute_path.is_file());
     }
 
     #[test]
