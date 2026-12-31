@@ -1034,10 +1034,19 @@ async fn batch_first_write_processed_then_disconnected_yields_unknown_and_not_at
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["outcome"]["outcome"], json!("unknown"));
     assert_eq!(items[1]["outcome"]["outcome"], json!("not_attempted"));
-    // No replay: exactly one PUT on the wire.
-    let request = journal.requests()[0].clone();
-    assert_eq!(request.method, "PUT");
-    assert_eq!(request.path, "/api/v2/tickets/1");
+    // No replay: exactly one PUT on the wire, with full body received.
+    let requests = journal.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "no replay after disconnect: got {} requests",
+        requests.len()
+    );
+    assert_eq!(requests[0].method, "PUT");
+    assert_eq!(requests[0].path, "/api/v2/tickets/1");
+    // The full JSON body was received before the disconnect.
+    let body: Value = serde_json::from_slice(&requests[0].body).expect("JSON body");
+    assert_eq!(body["status"], json!(4), "complete request body received");
     harness.shutdown().await;
 }
 
