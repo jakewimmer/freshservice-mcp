@@ -103,27 +103,29 @@ Unix (Linux) uses directory-handle-rooted file operations (`openat` with `O_NOFO
 
 ```bash
 # Full 19-tool server (all domain + direct API categories)
-FRESHSERVICE_DOMAIN=mycompany.freshservice.io \
+FRESHSERVICE_DOMAIN=mycompany.freshservice.com \
 FRESHSERVICE_API_KEY=your-key-here \
 ./target/release/freshservice-mcp --categories all,api_all
 
 # Ticket-focused triage (10 tools, no writes beyond ticket ops)
-FRESHSERVICE_DOMAIN=mycompany.freshservice.io \
+FRESHSERVICE_DOMAIN=mycompany.freshservice.com \
 FRESHSERVICE_API_KEY=your-key-here \
 ./target/release/freshservice-mcp --categories tickets
 
-# Read-only triage (8 read-only tools across all domains)
-FRESHSERVICE_DOMAIN=mycompany.freshservice.io \
+# Full domain surface (16 tools including mutations)
+# NOTE: this selection includes write and delete tools;
+# for genuinely read-only access use --categories api_read only
+FRESHSERVICE_DOMAIN=mycompany.freshservice.com \
 FRESHSERVICE_API_KEY=your-key-here \
 ./target/release/freshservice-mcp --categories tickets,people,organization,catalog
 
 # Direct API access only (3 tools)
-FRESHSERVICE_DOMAIN=mycompany.freshservice.io \
+FRESHSERVICE_DOMAIN=mycompany.freshservice.com \
 FRESHSERVICE_API_KEY=your-key-here \
 ./target/release/freshservice-mcp --categories api_all
 
 # With a default workspace and a persistent attachment directory
-FRESHSERVICE_DOMAIN=mycompany.freshservice.io \
+FRESHSERVICE_DOMAIN=mycompany.freshservice.com \
 FRESHSERVICE_API_KEY=your-key-here \
 ./target/release/freshservice-mcp \
   --categories all,api_all \

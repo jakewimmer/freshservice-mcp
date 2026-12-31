@@ -1521,3 +1521,37 @@ async fn direct_put_patch_and_catalog_order_bodies_are_preserved() {
     }
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn batch_oversized_upstream_success_is_unknown_not_rejected() {
+    // A batch where the first PUT succeeds (HTTP 200) but its response body
+    // exceeds the JSON limit: the outcome must be Unknown (processed but
+    // response lost), not Rejected, and the second item must be
+    // not_attempted.
+    let server = MockServer::start().await;
+    let huge: Vec<u8> = vec![b'x'; 17 * 1024 * 1024]; // 17 MiB > 16 MiB JSON limit
+    Mock::given(method("PUT"))
+        .and(path("/api/v2/tickets/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(huge))
+        .mount(&server)
+        .await;
+    let harness = spawn(&server).await;
+    let output = harness
+        .call_tool(
+            "ticket_write",
+            json!({
+                "action": "batch_update",
+                "tickets": [
+                    {"ticket_id": 1, "fields": {"status": 4}},
+                    {"ticket_id": 2, "fields": {"status": 4}}
+                ]
+            }),
+        )
+        .await
+        .expect("batch returns receipts despite oversized response");
+    let items = output["items"].as_array().expect("receipts");
+    assert_eq!(items[0]["outcome"]["outcome"], json!("unknown"));
+    assert_eq!(items[1]["outcome"]["outcome"], json!("not_attempted"));
+    assert_request_journal(&server, &[("PUT", "/api/v2/tickets/1")]).await;
+    harness.shutdown().await;
+}

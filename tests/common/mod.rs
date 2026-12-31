@@ -258,7 +258,9 @@ impl RawJournal {
                     }
                     ResponseScript::Abort => {
                         drop(reader);
-                        return;
+                        // Keep accepting connections so a replayed request
+                        // would be recorded and detectable by tests.
+                        continue;
                     }
                     ResponseScript::Stall(bytes) => {
                         let mut writer = reader.into_inner();
