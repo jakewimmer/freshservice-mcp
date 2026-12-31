@@ -298,8 +298,9 @@ fn is_public_v6(v6: std::net::Ipv6Addr) -> bool {
     let global_unicast = (segments[0] & 0xe000) == 0x2000;
     let iana_special_2001 = segments[0] == 0x2001 && segments[1] < 0x0200;
     let documentation_2001_db8 = segments[0] == 0x2001 && segments[1] == 0x0db8;
-    // 3fff::/20 documentation (RFC 9637).
-    let documentation_3fff = segments[0] == 0x3fff && (segments[1] & 0xfff0) == 0;
+    // 3fff::/20 documentation (RFC 9637): the first 20 bits are fixed, so the
+    // second hextet's top 4 bits must be zero (values 0x0000..=0x0fff).
+    let documentation_3fff = segments[0] == 0x3fff && (segments[1] & 0xf000) == 0;
     let sixto4 = segments[0] == 0x2002;
     global_unicast
         && !iana_special_2001
@@ -489,9 +490,13 @@ mod tests {
             "2002::1",
             // Reserved space outside 2000::/3.
             "4000::1",
-            // 3fff::/20 documentation (RFC 9637).
+            // 3fff::/20 documentation (RFC 9637): the whole /20 including
+            // boundary values just outside the /28.
             "3fff::1",
             "3fff:1::1",
+            "3fff:10::1",
+            "3fff:fff::1",
+            "3fff:db8::1",
         ] {
             let addr: IpAddr = hostile.parse().unwrap();
             assert!(
