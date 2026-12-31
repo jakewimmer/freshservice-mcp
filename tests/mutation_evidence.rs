@@ -1035,8 +1035,6 @@ async fn batch_worst_case_receipt_at_minimum_budget_preserves_all_items() {
 
 #[tokio::test]
 async fn multipart_note_exact_field_and_visibility() {
-    // Parse the multipart body and assert exact field names/values for a
-    // private note with an inline attachment.
     let server = MockServer::start().await;
     let content: &[u8] = &[0xDE, 0xAD, 0xBE, 0xEF];
     Mock::given(method("POST"))
@@ -1061,8 +1059,6 @@ async fn multipart_note_exact_field_and_visibility() {
         .expect("note succeeds");
 
     let request = &server.received_requests().await.expect("journal")[0];
-    // Assert exact multipart field names/values and that the body is
-    // multipart/form-data.
     let content_type = request
         .headers
         .get("content-type")
@@ -1073,29 +1069,82 @@ async fn multipart_note_exact_field_and_visibility() {
         content_type.starts_with("multipart/form-data"),
         "must be multipart: {content_type}"
     );
+    let boundary = content_type
+        .split("boundary=")
+        .nth(1)
+        .expect("boundary")
+        .to_owned();
+
+    // Parse the multipart body by its declared boundary into parts.
     let raw = &request.body;
-
-    // Assert exact multipart field names/values.
+    let delimiter = format!("--{boundary}\r\n");
+    let final_delimiter = format!("--{boundary}--");
     let body_text = String::from_utf8_lossy(raw).into_owned();
+    let segments: Vec<&str> = body_text.split(&delimiter).collect();
+    // segments[0] is empty; the last segment contains the final delimiter.
+    // Take all non-empty segments after the first, trimming the final
+    // delimiter from the last part.
+    let parts: Vec<&str> = segments[1..]
+        .iter()
+        .filter_map(|s| {
+            let trimmed = s.strip_suffix(&final_delimiter).unwrap_or(s);
+            (!trimmed.trim().is_empty()).then_some(trimmed)
+        })
+        .collect();
 
-    // Field "body" must carry the exact note body.
+    // Exactly three parts: body, private, attachments[].
+    assert_eq!(parts.len(), 3, "expected 3 multipart parts: {body_text}");
+
+    // Part 1: body field with exact value.
     assert!(
-        body_text.contains("name=\"body\"\r\n\r\nexact multipart test"),
-        "exact body field: {body_text}"
+        parts[0].contains("name=\"body\""),
+        "part 0 must be body: {}",
+        parts[0]
     );
-    // Field "private" must carry the exact value "true".
-    assert!(
-        body_text.contains("name=\"private\"\r\n\r\ntrue"),
-        "exact private field: {body_text}"
+    let body_content = parts[0].split("\r\n\r\n").nth(1).unwrap_or("");
+    assert_eq!(
+        body_content.trim_end(),
+        "exact multipart test",
+        "body field value"
     );
-    // Attachment part must have filename "proof.bin" and exact bytes.
+
+    // Part 2: private field with exact value "true".
     assert!(
-        body_text.contains("filename=\"proof.bin\""),
-        "filename: {body_text}"
+        parts[1].contains("name=\"private\""),
+        "part 1 must be private: {}",
+        parts[1]
     );
+    let private_content = parts[1].split("\r\n\r\n").nth(1).unwrap_or("");
+    assert_eq!(private_content.trim_end(), "true", "private field value");
+
+    // Part 3: attachment with filename and exact bytes.
     assert!(
-        raw.windows(content.len()).any(|w| w == content),
-        "exact attachment bytes in multipart payload"
+        parts[2].contains("filename=\"proof.bin\""),
+        "part 2 must be the attachment: {}",
+        parts[2]
+    );
+    // Find the third part's binary content in the raw body: after the third
+    // boundary, skip headers, and assert byte-for-byte equality.
+    let third_part_start = body_text
+        .match_indices(&delimiter)
+        .nth(2)
+        .map(|(pos, _)| pos)
+        .expect("third boundary");
+    let binary_start = third_part_start + delimiter.len();
+    let header_end = body_text[binary_start..]
+        .find("\r\n\r\n")
+        .expect("binary content start")
+        + 4;
+    let binary_begin = binary_start + header_end;
+    let binary_end = binary_begin + content.len();
+    assert!(
+        raw.len() >= binary_end,
+        "raw body must contain the attachment bytes"
+    );
+    assert_eq!(
+        &raw[binary_begin..binary_end],
+        content,
+        "attachment part must carry the exact decoded bytes"
     );
     harness.shutdown().await;
 }
@@ -1177,6 +1226,120 @@ async fn note_batch_rejection_body_matching_proves_both_modes() {
         &[
             ("POST", "/api/v2/tickets/90/notes"),
             ("POST", "/api/v2/tickets/90/notes"),
+        ],
+    )
+    .await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn note_batch_true_continues_after_mid_batch_rejection() {
+    // 3 notes: "alpha" (201), "beta" (400), "gamma" (201). With
+    // continue_on_error=true (default), all three must be dispatched and the
+    // receipts must show success, rejected, success.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/91/notes"))
+        .and(wiremock::matchers::body_string_contains("alpha"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "note": {"id": 1, "private": true}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/91/notes"))
+        .and(wiremock::matchers::body_string_contains("gamma"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "note": {"id": 3, "private": true}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/91/notes"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "description": "Validation failed"
+        })))
+        .mount(&server)
+        .await;
+    let harness = spawn(&server).await;
+    let output = harness
+        .call_tool(
+            "ticket_note",
+            json!({
+                "ticket_id": 91,
+                "bodies": ["alpha", "beta", "gamma"]
+            }),
+        )
+        .await
+        .expect("note batch with continuation returns receipts");
+    let items = output["items"].as_array().expect("receipts");
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["outcome"]["outcome"], json!("success"));
+    assert_eq!(items[1]["outcome"]["outcome"], json!("rejected"));
+    assert_eq!(items[2]["outcome"]["outcome"], json!("success"));
+    assert_request_journal(
+        &server,
+        &[
+            ("POST", "/api/v2/tickets/91/notes"),
+            ("POST", "/api/v2/tickets/91/notes"),
+            ("POST", "/api/v2/tickets/91/notes"),
+        ],
+    )
+    .await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn note_batch_false_stops_after_mid_batch_rejection() {
+    // 3 notes: "alpha" (201), "beta" (400), "gamma" (201). With
+    // continue_on_error=false, the batch must stop at "beta": only two POSTs
+    // on the wire, the third is not_attempted.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/92/notes"))
+        .and(wiremock::matchers::body_string_contains("alpha"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "note": {"id": 1, "private": true}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/92/notes"))
+        .and(wiremock::matchers::body_string_contains("gamma"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "note": {"id": 3, "private": true}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/92/notes"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "description": "Validation failed"
+        })))
+        .mount(&server)
+        .await;
+    let harness = spawn(&server).await;
+    let output = harness
+        .call_tool(
+            "ticket_note",
+            json!({
+                "ticket_id": 92,
+                "bodies": ["alpha", "beta", "gamma"],
+                "continue_on_error": false
+            }),
+        )
+        .await
+        .expect("note batch returns receipts");
+    let items = output["items"].as_array().expect("receipts");
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["outcome"]["outcome"], json!("success"));
+    assert_eq!(items[1]["outcome"]["outcome"], json!("rejected"));
+    assert_eq!(items[2]["outcome"]["outcome"], json!("not_attempted"));
+    assert_request_journal(
+        &server,
+        &[
+            ("POST", "/api/v2/tickets/92/notes"),
+            ("POST", "/api/v2/tickets/92/notes"),
         ],
     )
     .await;
