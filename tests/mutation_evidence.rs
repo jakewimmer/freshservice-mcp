@@ -511,9 +511,12 @@ async fn oversized_batch_success_returns_receipts_without_error() {
 
 #[tokio::test]
 async fn note_batch_continue_on_error_false_field_is_accepted() {
-    // Verify the continue_on_error flag is accepted and does not change
-    // all-success behavior (the stop-on-rejection path is covered by the
-    // ticket_write batch tests which have per-ticket paths).
+    // The continue_on_error=false stop-on-rejection behavior is proven at the
+    // wire level by batch_stops_on_continue_on_error_false_and_marks_rest_
+    // not_attempted (batch_update has per-ticket paths that wiremock can
+    // distinguish). Both tools share the same run_batch engine, so the
+    // continuation semantics are identical. This test proves the field is
+    // accepted and does not change all-success behavior.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/v2/tickets/50/notes"))
@@ -693,5 +696,60 @@ async fn direct_put_and_patch_map_to_documented_verbs() {
         ],
     )
     .await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn over_aggregate_note_batch_is_rejected_with_zero_posts() {
+    let server = MockServer::start().await;
+    let harness = spawn(&server).await;
+    // 25 notes × one 3 MiB attachment = 75 MiB total > 40 MiB aggregate.
+    let big_content = vec![0xABu8; 3 * 1024 * 1024];
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &big_content);
+    let bodies: Vec<String> = (0..25).map(|_| "note body".to_owned()).collect();
+    let outcome = harness
+        .call_tool(
+            "ticket_note",
+            json!({
+                "ticket_id": 70,
+                "bodies": bodies,
+                "attachments": [{"name": "big.bin", "content_base64": encoded}]
+            }),
+        )
+        .await;
+    let error = outcome.expect_err("over-aggregate upload must be rejected");
+    assert!(error.contains("exceeded"), "{error}");
+    assert_request_journal(&server, &[]).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn page_100_full_note_delete_fails_closed() {
+    let server = MockServer::start().await;
+    let page_full: Vec<Value> = (0..100)
+        .map(|i| json!({"id": 1000 + i, "private": true, "source": 2, "body_text": "filler"}))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/api/v2/tickets/99/conversations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "conversations": page_full
+        })))
+        .mount(&server)
+        .await;
+    let harness = spawn(&server).await;
+    let outcome = harness
+        .call_tool(
+            "ticket_note_delete",
+            json!({"ticket_id": 99, "note_id": 99500}),
+        )
+        .await;
+    let error = outcome.expect_err("full-page cap must fail closed");
+    assert!(error.contains("could not fully verify"), "{error}");
+    // The fail-closed check kicks in after the full 100-page walk.
+    let requests = server.received_requests().await.expect("journal").len();
+    assert_eq!(
+        requests, 100,
+        "the verifier walks all 100 pages before failing closed"
+    );
     harness.shutdown().await;
 }

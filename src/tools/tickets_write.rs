@@ -407,22 +407,43 @@ fn json_outcome(label: &str) -> Value {
 }
 
 /// Render ordered batch receipts, preserving every item's status.
-pub fn batch_receipts(receipts: &[BatchReceipt], total: usize) -> Value {
-    let items: Vec<Value> = receipts
-        .iter()
-        .map(|receipt| {
-            serde_json::json!({
-                "index": receipt.index,
-                "ticket_id": receipt.ticket_id,
-                "outcome": receipt.outcome.to_value(),
+///
+/// If detailed rejection errors would make the receipt exceed the response
+/// budget, details are dropped but every item's index, ticket_id and outcome
+/// label are retained (a compact all-item receipt always fits the minimum
+/// supported budget: 25 items × ~80 bytes ≈ 2 KB < 16,384).
+pub fn batch_receipts(receipts: &[BatchReceipt], total: usize, budget: usize) -> Value {
+    let build = |include_details: bool| -> Value {
+        let items: Vec<Value> = receipts
+            .iter()
+            .map(|receipt| {
+                let mut entry = serde_json::json!({
+                    "index": receipt.index,
+                    "ticket_id": receipt.ticket_id,
+                    "outcome": receipt.outcome.to_value(),
+                });
+                if !include_details
+                    && let Some(details) =
+                        entry.get_mut("outcome").and_then(|o| o.get_mut("details"))
+                {
+                    *details = Value::Null;
+                }
+                entry
             })
+            .collect();
+        serde_json::json!({
+            "items": items,
+            "total": total,
+            "completed": receipts.len(),
         })
-        .collect();
-    serde_json::json!({
-        "items": items,
-        "total": total,
-        "completed": receipts.len(),
-    })
+    };
+    let with_details = build(true);
+    if let Ok(measured) = crate::result_budget::measured_result(&with_details)
+        && measured.1 <= budget
+    {
+        return with_details;
+    }
+    build(false)
 }
 
 /// Execute one ordered batch. `attempt` runs item `index`; it returns the
@@ -632,7 +653,7 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
             )
             .await?;
             let receipts = finalize_receipts(receipts, &ids);
-            Ok(batch_receipts(&receipts, ids.len()))
+            Ok(batch_receipts(&receipts, ids.len(), ctx.budget))
         }
         "add_requested_items" => {
             let ticket_id = params
@@ -816,7 +837,7 @@ async fn ticket_note(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
     })
     .await?;
     let receipts = finalize_receipts(receipts, &ids);
-    Ok(batch_receipts(&receipts, ids.len()))
+    Ok(batch_receipts(&receipts, ids.len(), ctx.budget))
 }
 
 async fn ticket_note_delete(
@@ -860,7 +881,16 @@ async fn ticket_note_delete(
         }
         page += 1;
         if page > 100 {
-            break;
+            // Full 100th page: more conversations may exist, so verification
+            // is incomplete. Fail closed rather than risk an unverified DELETE.
+            return Err(Error::InvalidParameter {
+                name: "note_id",
+                reason: format!(
+                    "could not fully verify note {} on ticket {}: the conversation list \
+                     exceeds the verification limit; no DELETE sent",
+                    params.note_id, params.ticket_id
+                ),
+            });
         }
     }
     if matches.is_empty() {
