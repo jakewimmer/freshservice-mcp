@@ -1353,3 +1353,171 @@ async fn note_batch_false_stops_after_mid_batch_rejection() {
     .await;
     harness.shutdown().await;
 }
+
+// -- R3-TS-01: note-batch body dispatch order --------------------------------
+
+#[tokio::test]
+async fn note_batch_bodies_are_dispatched_in_order() {
+    // The multipart body of each recorded request must carry the note body
+    // in dispatch order (alpha, beta, gamma), not reversed or shuffled.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/95/notes"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "note": {"id": 1, "private": true}
+        })))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let harness = spawn(&server).await;
+    harness
+        .call_tool(
+            "ticket_note",
+            json!({"ticket_id": 95, "bodies": ["alpha", "beta", "gamma"]}),
+        )
+        .await
+        .expect("note batch succeeds");
+    let requests = server.received_requests().await.expect("journal");
+    assert_eq!(requests.len(), 3);
+    for (index, request) in requests.iter().enumerate() {
+        let body = String::from_utf8_lossy(&request.body).into_owned();
+        let expected = ["alpha", "beta", "gamma"][index];
+        assert!(
+            body.contains(&format!("name=\"body\"\r\n\r\n{expected}")),
+            "request {index} must carry note body {expected:?}: {body}"
+        );
+    }
+    harness.shutdown().await;
+}
+
+// -- R3-TS-02: invalid final attachment causes zero dispatch -----------------
+
+#[tokio::test]
+async fn note_batch_invalid_final_attachment_causes_zero_dispatch() {
+    let server = MockServer::start().await;
+    let harness = spawn(&server).await;
+    // A valid first attachment followed by a malformed-base64 second
+    // attachment: the entire batch must be prevalidated and rejected with
+    // zero dispatch.
+    let outcome = harness
+        .call_tool(
+            "ticket_note",
+            json!({
+                "ticket_id": 96,
+                "bodies": ["note 1", "note 2"],
+                "attachments": [
+                    {"name": "ok.txt", "content_base64": "aGVsbG8="},
+                    {"name": "bad.bin", "content_base64": "!!!not-base64!!!"}
+                ]
+            }),
+        )
+        .await;
+    assert!(outcome.is_err(), "invalid base64 must fail prevalidation");
+    assert_request_journal(&server, &[]).await;
+    harness.shutdown().await;
+}
+
+// -- R3-TS-03: request body assertions for direct PUT/PATCH/catalog/requested items
+
+#[tokio::test]
+async fn direct_put_patch_and_catalog_order_bodies_are_preserved() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v2/products/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"product": {"id": 1}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/api/v2/products/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"product": {"id": 1}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/service_catalog/items/8/place_request"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"service_request": {"id": 55}})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/21/requested_items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"requested_items": []})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v2/tickets/21/requested_items/500"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"requested_item": {"id": 500}})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let harness = spawn(&server).await;
+    harness
+        .call_tool(
+            "api_write",
+            json!({"method": "PUT", "path": "products/1", "body": {"name": "Updated Widget", "price": 99.99}}),
+        )
+        .await
+        .expect("PUT succeeds");
+    harness
+        .call_tool(
+            "api_write",
+            json!({"method": "PATCH", "path": "products/1", "body": {"description": "Patched"}}),
+        )
+        .await
+        .expect("PATCH succeeds");
+    harness
+        .call_tool(
+            "catalog_order",
+            json!({"display_id": 8, "request": {"quantity": 2, "requested_for": {"email": "x@y.test"}}}),
+        )
+        .await
+        .expect("catalog order succeeds");
+    harness
+        .call_tool(
+            "ticket_write",
+            json!({
+                "action": "add_requested_items",
+                "ticket_id": 21,
+                "items": {"requested_items": [{"service_item_id": 8, "quantity": 1}]}
+            }),
+        )
+        .await
+        .expect("add requested items succeeds");
+    harness
+        .call_tool(
+            "ticket_write",
+            json!({
+                "action": "update_requested_item",
+                "ticket_id": 21,
+                "requested_item_id": 500,
+                "items": {"quantity": 3}
+            }),
+        )
+        .await
+        .expect("update requested item succeeds");
+
+    let requests = server.received_requests().await.expect("journal");
+    assert_eq!(requests.len(), 5);
+    // Each request must carry its exact JSON body.
+    let expected_bodies: Vec<Value> = vec![
+        json!({"name": "Updated Widget", "price": 99.99}),
+        json!({"description": "Patched"}),
+        json!({"quantity": 2, "requested_for": {"email": "x@y.test"}}),
+        json!({"requested_items": [{"service_item_id": 8, "quantity": 1}]}),
+        json!({"quantity": 3}),
+    ];
+    for (index, expected) in expected_bodies.iter().enumerate() {
+        let body: Value = serde_json::from_slice(&requests[index].body).expect("JSON body");
+        assert_eq!(
+            body, *expected,
+            "request {index} must carry its exact intended payload"
+        );
+    }
+    harness.shutdown().await;
+}
