@@ -1,0 +1,40 @@
+[package]
+name = "freshservice-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "MCP server for agents operating a Freshservice v2 tenant over stdio"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/jakewimmer/freshservice-mcp"
+publish = false
+
+[lib]
+name = "freshservice_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "freshservice-mcp"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "=0.23.1"
+clap = { version = "=4.6.10", features = ["derive"] }
+rmcp = { version = "=3.17.1", default-features = false, features = ["server", "macros", "transport-io"] }
+reqwest = { version = "=0.13.6", default-features = false, features = ["rustls", "stream", "multipart"] }
+# Safe rooted file operations for the attachment exchange directory: openat
+# with O_NOFOLLOW/O_EXCL against a held root directory handle, plus fstat
+# checks that reject nonregular files without a check-then-reopen window.
+rustix = { version = "=1.1.7", default-features = false, features = ["std", "fs"] }
+schemars = "=1.2.3"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+tempfile = "=3.27.0"
+thiserror = "=2.0.24"
+tokio = { version = "=1.55.1", features = ["macros", "rt-multi-thread", "io-util", "process", "sync", "time", "net"] }
+tracing = "=0.1.45"
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
+
+[dev-dependencies]
+rcgen = "=0.14.12"
+rmcp = { version = "=3.17.1", features = ["client"] }
+wiremock = "=0.6.5"

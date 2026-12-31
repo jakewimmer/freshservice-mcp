@@ -1,0 +1,9 @@
+# Rust build artifacts
+/target
+
+# Local operator notes and material that must never be packaged or committed.
+/.local/
+
+# Environment files that could carry tenant credentials.
+.env
+.env.*

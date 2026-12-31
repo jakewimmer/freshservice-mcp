@@ -1,0 +1,87 @@
+name: CI
+
+# Every push and pull request: the full local gate on Linux plus release
+# builds on Windows and Apple Silicon so all three ship targets keep compiling.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          toolchain: "1.100.1"
+      - name: Format check
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Release build
+        run: cargo build --release --locked
+
+  windows-build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      # Non-FIPS aws-lc-sys builds use its documented prebuilt NASM objects
+      # when no NASM assembler is installed on the runner.
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          toolchain: "1.100.1"
+          target: x86_64-pc-windows-msvc
+      - name: Build release binary
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke test --version and --help without tenant credentials
+        run: |
+          Remove-Item Env:FRESHSERVICE_DOMAIN -ErrorAction SilentlyContinue
+          Remove-Item Env:FRESHSERVICE_API_KEY -ErrorAction SilentlyContinue
+          & "target/x86_64-pc-windows-msvc/release/freshservice-mcp.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "target/x86_64-pc-windows-msvc/release/freshservice-mcp.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  macos-build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          toolchain: "1.100.1"
+          target: aarch64-apple-darwin
+      - name: Build release binary
+        run: cargo build --release --locked --target aarch64-apple-darwin
+      - name: Smoke test --version and --help without tenant credentials
+        run: |
+          env -u FRESHSERVICE_DOMAIN -u FRESHSERVICE_API_KEY \
+            "target/aarch64-apple-darwin/release/freshservice-mcp" --version
+          env -u FRESHSERVICE_DOMAIN -u FRESHSERVICE_API_KEY \
+            "target/aarch64-apple-darwin/release/freshservice-mcp" --help > /dev/null

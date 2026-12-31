@@ -1,0 +1,680 @@
+// pattern: Imperative Shell
+//! Bounded HTTP transport for the fixed Freshservice v2 tenant surface.
+//!
+//! Every request targets the fixed `https://<tenant>/api/v2` origin built at
+//! startup from the validated domain. Redirects and proxies are disabled so
+//! tenant credentials can never leave the origin. Response bodies are streamed
+//! under hard size limits, every operation runs under a total deadline with a
+//! bounded connection count, and all failures are categorized without raw
+//! bodies, credentials, or credential-bearing URLs.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::redirect::Policy;
+use reqwest::{Client, Method, RequestBuilder, Response, Url};
+use serde_json::Value;
+use tokio::sync::Semaphore;
+
+use crate::config::Config;
+use crate::error::{Error, FieldError, RateLimitInfo, sanitize_text};
+use crate::identifiers::validate_path_segment;
+use crate::limits::{
+    BINARY_AGGREGATE_LIMIT, CONNECT_TIMEOUT, JSON_BODY_LIMIT, MAX_FILTER_QUERY_LEN,
+    OPERATION_DEADLINE,
+};
+
+/// One completed upstream response: status, optional parsed JSON body, and
+/// rate-limit metadata when the upstream supplied it.
+#[derive(Debug, Clone)]
+pub struct ApiResponse {
+    pub status: u16,
+    pub value: Option<Value>,
+    pub rate_limit: Option<RateLimitInfo>,
+}
+
+impl ApiResponse {
+    /// True when the status is a definitive item-level rejection (4xx) that a
+    /// batch may record and continue past.
+    pub fn is_item_level_rejection(&self) -> bool {
+        (400..500).contains(&self.status)
+    }
+}
+
+pub struct TenantClient {
+    http: Client,
+    api_base: Url,
+    auth_header: HeaderValue,
+    deadline: Duration,
+    json_limit: usize,
+    transfers: Arc<Semaphore>,
+}
+
+impl TenantClient {
+    /// Build a client against the fixed production origin from configuration.
+    pub fn new(config: &Config) -> Result<Self, Error> {
+        Self::build(
+            api_base_url(config.origin()),
+            config.api_key(),
+            OPERATION_DEADLINE,
+            JSON_BODY_LIMIT,
+        )
+    }
+
+    /// Build a client against an explicit API base URL and deadline.
+    ///
+    /// Intended for loopback HTTP test doubles only. The production entry
+    /// point never selects a base URL and never overrides the deadline.
+    #[doc(hidden)]
+    pub fn new_for_testing(
+        api_base: Url,
+        api_key: &str,
+        deadline: Duration,
+        json_limit: usize,
+    ) -> Result<Self, Error> {
+        Self::build(api_base, api_key, deadline, json_limit)
+    }
+
+    /// Expose the fixed API base for verification; it contains no credentials.
+    #[doc(hidden)]
+    pub fn api_base(&self) -> &Url {
+        &self.api_base
+    }
+
+    fn build(
+        api_base: Url,
+        api_key: &str,
+        deadline: Duration,
+        json_limit: usize,
+    ) -> Result<Self, Error> {
+        let http = client_builder().build().map_err(|_| Error::ClientInit)?;
+        // Basic auth with the API key as username and a fixed "X" password,
+        // per the Freshservice v2 scheme. Precomputed once and attached per
+        // request; never logged or echoed.
+        let credentials = format!("{api_key}:X");
+        let auth_header = HeaderValue::from_str(&format!("Basic {}", B64.encode(credentials)))
+            .map_err(|_| Error::ClientInit)?;
+        Ok(Self {
+            http,
+            api_base,
+            auth_header,
+            deadline,
+            json_limit,
+            transfers: Arc::new(Semaphore::new(crate::limits::MAX_CONCURRENT_TRANSFERS)),
+        })
+    }
+
+    /// Build a fixed-shape URL from validated path segments and query pairs.
+    ///
+    /// Segments are re-validated here even though callers validate first: no
+    /// unvalidated byte can reach URL construction. Query values are encoded
+    /// separately from the path by the URL builder.
+    pub fn build_url(&self, segments: &[&str], query: &[(String, String)]) -> Result<Url, Error> {
+        for segment in segments {
+            validate_path_segment("path segment", segment)?;
+        }
+        let mut url = self.api_base.clone();
+        {
+            let mut path = url.path_segments_mut().map_err(|_| Error::ClientInit)?;
+            for segment in segments {
+                path.push(segment);
+            }
+        }
+        for (name, value) in query {
+            validate_query_name(name)?;
+            if value.len() > MAX_FILTER_QUERY_LEN {
+                return Err(Error::InvalidParameter {
+                    name: "query value",
+                    reason: format!(
+                        "the value is longer than the {MAX_FILTER_QUERY_LEN} byte limit"
+                    ),
+                });
+            }
+        }
+        if !query.is_empty() {
+            url.query_pairs_mut()
+                .extend_pairs(query.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        }
+        Ok(url)
+    }
+
+    /// Perform one bounded JSON GET against a fixed path.
+    pub async fn get_json(
+        &self,
+        segments: &[&str],
+        query: &[(String, String)],
+        not_found_kind: &'static str,
+    ) -> Result<(Value, Option<RateLimitInfo>), Error> {
+        let url = self.build_url(segments, query)?;
+        let api = self.execute(Method::GET, url, None).await?;
+        if api.status == 404 {
+            return Err(Error::NotFound {
+                kind: not_found_kind,
+            });
+        }
+        if api.status == 200 {
+            let value = api.value.ok_or(Error::MalformedJson)?;
+            return Ok((value, api.rate_limit));
+        }
+        Err(rejection_error(api.status, api.value))
+    }
+
+    /// Perform one bounded JSON write (POST/PUT/PATCH) or DELETE.
+    ///
+    /// Definitive item-level rejections (4xx) return as `ApiResponse` data so
+    /// callers can classify them; auth, throttling, redirect, and systemic
+    /// failures return as errors.
+    pub async fn send_json(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(String, String)],
+        body: Option<&Value>,
+    ) -> Result<ApiResponse, Error> {
+        let url = self.build_url(segments, query)?;
+        let payload =
+            body.map(serde_json::to_vec)
+                .transpose()
+                .map_err(|_| Error::InvalidParameter {
+                    name: "body",
+                    reason: "the request body could not be serialized".to_owned(),
+                })?;
+        self.execute(method, url, payload.as_deref()).await
+    }
+
+    /// Execute one authenticated request end to end under a single deadline:
+    /// connection, response status classification, and the full bounded body
+    /// read all complete inside the per-operation deadline or the operation
+    /// fails as a timeout. The concurrency permit is held across the whole
+    /// operation, bounding simultaneous transfers.
+    async fn execute(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&[u8]>,
+    ) -> Result<ApiResponse, Error> {
+        let _permit = self
+            .transfers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::ClientInit)?;
+        let deadline = self.deadline;
+        let future = async {
+            let request = self.prepare(method, url, body);
+            let response = request.send().await.map_err(|_| Error::Connect)?;
+            let rate_limit = rate_limit_from(response.headers());
+            let status = response.status().as_u16();
+            match status {
+                401 => Err(Error::Unauthorized),
+                403 => Err(Error::Forbidden),
+                429 => Err(Error::RateLimited { info: rate_limit }),
+                300..=399 => Err(Error::UnexpectedRedirect { status }),
+                _ => self.finish(response).await,
+            }
+        };
+        tokio::time::timeout(deadline, future)
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+
+    /// Read the response body under the JSON limit and parse it when present.
+    ///
+    /// Non-2xx bodies are read too, but only their sanitized field-level
+    /// validation details ever leave this module; raw bodies are dropped.
+    async fn finish(&self, response: Response) -> Result<ApiResponse, Error> {
+        let status = response.status().as_u16();
+        let rate_limit = rate_limit_from(response.headers());
+        let bytes = self
+            .read_limited(response, self.json_limit, crate::error::BodyKind::Json)
+            .await?;
+        let value = if bytes.is_empty() {
+            None
+        } else {
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => Some(value),
+                // Non-JSON error bodies still carry a usable status; success
+                // bodies must parse.
+                Err(error) if (400..600).contains(&status) => {
+                    tracing::debug!(target: "freshservice_mcp::http",
+                        "unparsable error body (HTTP {status}): {error}");
+                    None
+                }
+                Err(_) => return Err(Error::MalformedJson),
+            }
+        };
+        Ok(ApiResponse {
+            status,
+            value,
+            rate_limit,
+        })
+    }
+
+    /// Prepare an authenticated request with fixed headers.
+    fn prepare(&self, method: Method, url: Url, body: Option<&[u8]>) -> RequestBuilder {
+        let mut request = self
+            .http
+            .request(method, url)
+            .header(AUTHORIZATION, &self.auth_header)
+            .header(ACCEPT, "application/json");
+        if let Some(bytes) = body {
+            request = request
+                .header(CONTENT_TYPE, "application/json")
+                .body(bytes.to_vec());
+        }
+        request
+    }
+
+    /// Stream the response body under a hard size limit, without requiring a
+    /// Content-Length header. Oversized bodies fail with no partial result.
+    pub async fn read_limited(
+        &self,
+        mut response: Response,
+        limit: usize,
+        kind: crate::error::BodyKind,
+    ) -> Result<Vec<u8>, Error> {
+        if let Some(length) = response.content_length()
+            && length > limit as u64
+        {
+            return Err(Error::BodyTooLarge {
+                kind,
+                limit_bytes: limit,
+            });
+        }
+        let mut body = Vec::with_capacity(64 * 1024);
+        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Body)? {
+            if body.len().saturating_add(chunk.len()) > limit {
+                return Err(Error::BodyTooLarge {
+                    kind,
+                    limit_bytes: limit,
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
+    /// Stream an attachment body under the per-operation aggregate limit.
+    ///
+    /// Used for tenant and storage attachment fetches; the aggregate counter
+    /// is supplied by the caller so one operation spanning several files
+    /// shares one budget.
+    pub async fn read_binary_limited(
+        &self,
+        response: Response,
+        remaining: &mut usize,
+    ) -> Result<Vec<u8>, Error> {
+        let limit = *remaining;
+        let bytes = self
+            .read_limited(response, limit, crate::error::BodyKind::Binary)
+            .await?;
+        *remaining -= bytes.len();
+        Ok(bytes)
+    }
+}
+
+/// The aggregate attachment byte budget for one operation.
+pub fn binary_aggregate_limit() -> usize {
+    BINARY_AGGREGATE_LIMIT
+}
+
+/// The client builder shared by the tenant client and attachment fetches.
+///
+/// No redirects, no proxies, no cookies; TLS via rustls; bounded connect
+/// time. The transport configuration is identical everywhere so a hostile
+/// upstream can never negotiate a more permissive path.
+pub fn client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .redirect(Policy::none())
+        .no_proxy()
+        .connect_timeout(CONNECT_TIMEOUT)
+}
+
+/// Derive the fixed API base URL from a validated tenant origin.
+pub fn api_base_url(origin: &Url) -> Url {
+    let mut base = origin.clone();
+    base.set_path(crate::limits::API_BASE_PATH);
+    base.set_query(None);
+    base.set_fragment(None);
+    base
+}
+
+/// Validate one structured query parameter name.
+fn validate_query_name(name: &str) -> Result<(), Error> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::InvalidParameter {
+            name: "query name",
+            reason: format!("{name:?} is not a safe query parameter name"),
+        })
+    }
+}
+
+/// Extract rate-limit metadata from response headers when present.
+///
+/// Only bounded digit strings are retained; HTTP-date retry-after and
+/// malformed values are omitted so hostile text cannot reach errors, and
+/// missing values imply nothing about the remaining budget.
+pub fn rate_limit_from(headers: &HeaderMap) -> Option<RateLimitInfo> {
+    let value = |name: &str, max_len: usize| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= max_len
+                    && value.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .map(str::to_owned)
+    };
+    let info = RateLimitInfo {
+        limit: value("x-ratelimit-limit", 19),
+        remaining: value("x-ratelimit-remaining", 19),
+        reset: value("x-ratelimit-reset", 19),
+        retry_after: value("retry-after", crate::limits::MAX_RETRY_AFTER_DIGITS),
+    };
+    if info.is_empty() { None } else { Some(info) }
+}
+
+/// Map a non-success status to a sanitized error, extracting bounded
+/// field-level validation details from the upstream body when available.
+pub fn rejection_error(status: u16, body: Option<Value>) -> Error {
+    match status {
+        401 => Error::Unauthorized,
+        403 => Error::Forbidden,
+        429 => Error::RateLimited { info: None },
+        300..=399 => Error::UnexpectedRedirect { status },
+        _ => {
+            let details = validation_details(body.as_ref());
+            Error::ValidationFailed { status, details }
+        }
+    }
+}
+
+/// Extract sanitized, bounded field-level validation details from an upstream
+/// error body of the documented shapes.
+///
+/// Recognizes `{"description": ..., "errors": [{"field", "message"}, ...]}`
+/// and falls back to a top-level `message` or `code` string. All fragments
+/// pass through link redaction and sanitization and are bounded; nothing else
+/// in the body is retained. URLs are redacted before display so signed or
+/// credential-bearing links can never surface in an error message.
+pub fn validation_details(body: Option<&Value>) -> Vec<FieldError> {
+    let Some(body) = body else {
+        return Vec::new();
+    };
+    let mut details = Vec::new();
+    if let Some(description) = body.get("description").and_then(Value::as_str) {
+        let clean = sanitize_untrusted(description);
+        if !clean.is_empty() {
+            details.push(FieldError {
+                field: "description".to_owned(),
+                message: clean,
+            });
+        }
+    }
+    if let Some(errors) = body.get("errors").and_then(Value::as_array) {
+        for error in errors.iter().take(8) {
+            let field = error
+                .get("field")
+                .and_then(Value::as_str)
+                .map(sanitize_untrusted)
+                .unwrap_or_else(|| "field".to_owned());
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .map(sanitize_untrusted)
+                .unwrap_or_default();
+            if !message.is_empty() {
+                details.push(FieldError { field, message });
+            }
+        }
+    }
+    if details.is_empty() {
+        for key in ["message", "code"] {
+            if let Some(text) = body.get(key).and_then(Value::as_str) {
+                let clean = sanitize_untrusted(text);
+                if !clean.is_empty() {
+                    details.push(FieldError {
+                        field: key.to_owned(),
+                        message: clean,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    details
+}
+
+/// Sanitize one untrusted upstream text fragment for display: redact any
+/// whitespace-delimited token that carries a URL scheme (signed links,
+/// credential-bearing URLs), then bound the length without splitting
+/// multibyte characters.
+pub fn sanitize_untrusted(raw: &str) -> String {
+    let without_links = raw
+        .split_ascii_whitespace()
+        .map(|token| {
+            if token.contains("://") {
+                "[redacted-url]"
+            } else {
+                token
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    sanitize_text(&without_links, crate::limits::MAX_SANITIZED_TEXT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::limits::MAX_PATH_SEGMENT_LEN;
+
+    fn test_client() -> TenantClient {
+        let base: Url = "http://127.0.0.1:1/api/v2"
+            .parse()
+            .expect("test base parses");
+        TenantClient::new_for_testing(
+            base,
+            "synthetic-key",
+            Duration::from_secs(5),
+            JSON_BODY_LIMIT,
+        )
+        .unwrap_or_else(|e| panic!("test client must build: {e}"))
+    }
+
+    #[test]
+    fn api_base_is_derived_from_origin_without_ambient_parts() {
+        let origin: Url = "https://mycompany.freshservice.com/"
+            .parse()
+            .expect("origin parses");
+        let base = api_base_url(&origin);
+        assert_eq!(base.as_str(), "https://mycompany.freshservice.com/api/v2");
+    }
+
+    #[test]
+    fn build_url_encodes_path_and_query_separately() {
+        let client = test_client();
+        let url = client
+            .build_url(
+                &["tickets", "123", "conversations"],
+                &[("page".to_owned(), "2".to_owned())],
+            )
+            .unwrap_or_else(|e| panic!("url must build: {e}"));
+        assert_eq!(
+            url.as_str(),
+            "http://127.0.0.1:1/api/v2/tickets/123/conversations?page=2"
+        );
+        // The native filter query is encoded as a single value; its inner
+        // double quotes are percent-encoded by the URL builder, never
+        // reinterpreted as URL syntax.
+        let url = client
+            .build_url(
+                &["search", "tickets"],
+                &[("query".to_owned(), "\"status:2 AND priority:1\"".to_owned())],
+            )
+            .unwrap_or_else(|e| panic!("url must build: {e}"));
+        assert!(
+            url.query()
+                .is_some_and(|q| q.contains("query=%22status%3A2")),
+            "{}",
+            url
+        );
+    }
+
+    #[test]
+    fn build_url_rejects_unsafe_segments_and_query_names() {
+        let client = test_client();
+        for hostile in ["..", "a/b", "a%20b", "a:b", "a.b"] {
+            assert!(
+                client.build_url(&["tickets", hostile], &[]).is_err(),
+                "expected rejection of segment {hostile:?}"
+            );
+        }
+        assert!(
+            client
+                .build_url(&["tickets"], &[("bad name".to_owned(), "1".to_owned())])
+                .is_err(),
+            "expected rejection of unsafe query name"
+        );
+        assert!(
+            client
+                .build_url(
+                    &["tickets"],
+                    &[("q".to_owned(), "x".repeat(MAX_FILTER_QUERY_LEN + 1))]
+                )
+                .is_err(),
+            "expected rejection of oversized query value"
+        );
+        let long = "a".repeat(MAX_PATH_SEGMENT_LEN + 1);
+        assert!(client.build_url(&[&long], &[]).is_err());
+    }
+
+    #[test]
+    fn item_level_rejection_classification() {
+        let ok = ApiResponse {
+            status: 200,
+            value: None,
+            rate_limit: None,
+        };
+        assert!(!ok.is_item_level_rejection());
+        for status in [400, 404, 409, 422] {
+            let rejected = ApiResponse {
+                status,
+                value: None,
+                rate_limit: None,
+            };
+            assert!(rejected.is_item_level_rejection(), "HTTP {status}");
+        }
+    }
+
+    #[test]
+    fn validation_details_extracts_bounded_fields() {
+        let body: Value = serde_json::json!({
+            "description": "Validation failed\nwith \u{1}detail",
+            "errors": [
+                {"field": "status", "message": "is not a valid status"},
+                {"field": "category", "message": "can't be blank"},
+                {"field": "extra", "message": "ignored beyond eight"}
+            ]
+        });
+        let details = validation_details(Some(&body));
+        assert_eq!(details.len(), 4);
+        assert_eq!(details[0].message, "Validation failed with  detail");
+        assert_eq!(details[1].field, "status");
+
+        // Alternative shape: top-level message.
+        let body: Value = serde_json::json!({"message": "cannot delete"});
+        let details = validation_details(Some(&body));
+        assert_eq!(details[0].field, "message");
+
+        // No body, no details.
+        assert!(validation_details(None).is_empty());
+    }
+
+    #[test]
+    fn validation_details_redact_signed_links_in_every_field() {
+        // A signed URL appearing in any accepted field is redacted before it
+        // can reach an error message or diagnostic.
+        let signed = "https://s3.amazonaws.com/cdn.freshgenie.com/data/helpdesk/attachments/production/1/file.pdf?X-Amz-Signature=abc123&X-Amz-Expires=600";
+        let body: Value = serde_json::json!({
+            "description": format!("upload failed for {signed}"),
+            "errors": [
+                {"field": signed, "message": format!("link {signed} rejected")}
+            ],
+            "message": format!("see {signed} for detail"),
+            "code": signed,
+        });
+        let details = validation_details(Some(&body));
+        assert!(!details.is_empty());
+        for detail in &details {
+            assert!(
+                !detail.field.contains("://") && !detail.message.contains("://"),
+                "signed URL leaked in {:?}",
+                detail
+            );
+            assert!(
+                !detail.message.contains("X-Amz-Signature")
+                    && !detail.field.contains("X-Amz-Signature"),
+                "signature leaked in {:?}",
+                detail
+            );
+        }
+        assert!(
+            details.iter().any(|d| d.message.contains("[redacted-url]")),
+            "redaction marker expected: {details:?}"
+        );
+    }
+
+    #[test]
+    fn validation_details_never_panics_on_multibyte_fragments() {
+        // Mixed-width multibyte text at the field-length and message-length
+        // boundaries: bounding must never split a character or panic.
+        let long_multibyte = "é🚀".repeat(400);
+        let body: Value = serde_json::json!({
+            "description": long_multibyte,
+            "errors": [{"field": long_multibyte, "message": long_multibyte}],
+        });
+        let details = validation_details(Some(&body));
+        for detail in &details {
+            assert!(detail.message.is_char_boundary(detail.message.len()));
+            assert!(detail.field.is_char_boundary(detail.field.len()));
+            assert!(detail.message.len() <= crate::limits::MAX_SANITIZED_TEXT);
+            assert!(detail.field.len() <= crate::limits::MAX_SANITIZED_TEXT);
+        }
+    }
+
+    #[test]
+    fn rate_limit_from_accepts_only_bounded_digits() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-limit", HeaderValue::from_static("100"));
+        headers.insert("retry-after", HeaderValue::from_static("30"));
+        let info = rate_limit_from(&headers).expect("numeric headers produce info");
+        assert_eq!(info.limit.as_deref(), Some("100"));
+        assert_eq!(info.retry_after.as_deref(), Some("30"));
+        headers.insert(
+            "retry-after",
+            HeaderValue::from_static("Wed, 21 Oct 2026 07:28:00 GMT"),
+        );
+        let info = rate_limit_from(&headers);
+        assert!(info.unwrap().retry_after.is_none());
+    }
+
+    #[test]
+    fn auth_header_is_basic_key_with_x_password() {
+        let client = test_client();
+        let expected = format!("Basic {}", B64.encode("synthetic-key:X"));
+        assert_eq!(client.auth_header.to_str().unwrap(), expected);
+    }
+}
