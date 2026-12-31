@@ -1242,3 +1242,108 @@ async fn multipart_note_exact_field_and_visibility() {
     );
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn note_batch_true_continues_after_mid_batch_rejection() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/91/notes"))
+        .and(wiremock::matchers::body_string_contains("alpha"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "note": {"id": 1, "private": true}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/91/notes"))
+        .and(wiremock::matchers::body_string_contains("gamma"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "note": {"id": 3, "private": true}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/91/notes"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "description": "Validation failed"
+        })))
+        .mount(&server)
+        .await;
+    let harness = spawn(&server).await;
+    let output = harness
+        .call_tool(
+            "ticket_note",
+            json!({"ticket_id": 91, "bodies": ["alpha", "beta", "gamma"]}),
+        )
+        .await
+        .expect("note batch returns receipts");
+    let items = output["items"].as_array().expect("receipts");
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["outcome"]["outcome"], json!("success"));
+    assert_eq!(items[1]["outcome"]["outcome"], json!("rejected"));
+    assert_eq!(items[2]["outcome"]["outcome"], json!("success"));
+    assert_request_journal(
+        &server,
+        &[
+            ("POST", "/api/v2/tickets/91/notes"),
+            ("POST", "/api/v2/tickets/91/notes"),
+            ("POST", "/api/v2/tickets/91/notes"),
+        ],
+    )
+    .await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn note_batch_false_stops_after_mid_batch_rejection() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/92/notes"))
+        .and(wiremock::matchers::body_string_contains("alpha"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "note": {"id": 1, "private": true}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/92/notes"))
+        .and(wiremock::matchers::body_string_contains("gamma"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "note": {"id": 3, "private": true}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets/92/notes"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "description": "Validation failed"
+        })))
+        .mount(&server)
+        .await;
+    let harness = spawn(&server).await;
+    let output = harness
+        .call_tool(
+            "ticket_note",
+            json!({
+                "ticket_id": 92,
+                "bodies": ["alpha", "beta", "gamma"],
+                "continue_on_error": false
+            }),
+        )
+        .await
+        .expect("note batch returns receipts");
+    let items = output["items"].as_array().expect("receipts");
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["outcome"]["outcome"], json!("success"));
+    assert_eq!(items[1]["outcome"]["outcome"], json!("rejected"));
+    assert_eq!(items[2]["outcome"]["outcome"], json!("not_attempted"));
+    assert_request_journal(
+        &server,
+        &[
+            ("POST", "/api/v2/tickets/92/notes"),
+            ("POST", "/api/v2/tickets/92/notes"),
+        ],
+    )
+    .await;
+    harness.shutdown().await;
+}
