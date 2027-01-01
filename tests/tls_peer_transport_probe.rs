@@ -67,10 +67,22 @@ async fn raw_rustls_handshake_reaches_the_tls_peer() {
         .await
         .expect("write request over TLS");
     let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut response))
+    let mut buffer = [0u8; 1024];
+    let read_all = async {
+        // The fixture peer closes without TLS close_notify; tolerate that
+        // EOF shape instead of requiring a clean shutdown.
+        loop {
+            match tls.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(read) => response.extend_from_slice(&buffer[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(error) => panic!("read over raw TLS failed: {error}"),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), read_all)
         .await
-        .expect("read response within 5s")
-        .expect("read");
+        .expect("read response within 5s");
     assert!(
         response.starts_with(b"HTTP/1.1 200"),
         "expected an HTTP response over raw TLS: {response:?}"
