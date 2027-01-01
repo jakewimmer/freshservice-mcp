@@ -223,6 +223,10 @@ pub struct RecordedRequest {
 pub enum ResponseScript {
     /// Write these bytes, then close cleanly.
     Bytes(Vec<u8>),
+    /// Write these bytes, then hold the connection open (server-side
+    /// keep-alive) while the accept loop continues to accept. Responses must
+    /// carry Content-Length: the client cannot rely on EOF for framing.
+    KeepAlive(Vec<u8>),
     /// Accept and immediately abort the connection.
     Abort,
     /// Write these bytes and then hold the connection open forever without
@@ -231,9 +235,11 @@ pub enum ResponseScript {
 }
 
 impl RawJournal {
-    /// Start a listener that accepts up to 8 sequential connections, reads
+    /// Start a listener that accepts up to 64 sequential connections, reads
     /// each full request (including Content-Length-delimited body), records
-    /// it, and applies the script.
+    /// it, and applies the script. The cap exceeds the largest mutation
+    /// batch (25): with idle-pool retention disabled every request dials its
+    /// own connection, so one call can open many connections.
     pub fn start(script: ResponseScript) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
@@ -244,7 +250,7 @@ impl RawJournal {
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let shared = Arc::clone(&recorded);
         let handle = tokio::spawn(async move {
-            for _ in 0..8 {
+            for _ in 0..64 {
                 let (stream, _) = match listener.accept().await {
                     Ok(accepted) => accepted,
                     Err(_) => return,
@@ -257,6 +263,19 @@ impl RawJournal {
                         let mut writer = reader.into_inner();
                         writer.write_all(bytes).await.expect("write scripted bytes");
                         writer.flush().await.expect("flush");
+                    }
+                    ResponseScript::KeepAlive(bytes) => {
+                        let mut writer = reader.into_inner();
+                        writer.write_all(bytes).await.expect("write scripted bytes");
+                        writer.flush().await.expect("flush");
+                        // Server-side keep-alive: park the connection open in a
+                        // detached task (until this journal is torn down) so a
+                        // pooling client would reuse it for its next request —
+                        // which this loop, parked on accept, would never read.
+                        let _hold_open = tokio::spawn(async move {
+                            let _connection = writer;
+                            std::future::pending::<()>().await;
+                        });
                     }
                     ResponseScript::Abort => {
                         drop(reader);

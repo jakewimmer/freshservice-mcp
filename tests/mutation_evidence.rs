@@ -107,7 +107,9 @@ async fn note_with_inline_base64_attachment_carries_bytes_and_private_flag() {
         )
         .await
         .expect("note with attachment succeeds");
-    assert_eq!(output["items"][0]["outcome"]["outcome"], json!("success"));
+    assert_eq!(output["outcome"], json!("success"));
+    assert_eq!(output["operation"], json!("add note"));
+    assert_eq!(output["status"], json!(201));
 
     // The multipart body must carry the exact decoded bytes and private=true.
     let request = &server.received_requests().await.expect("journal")[0];
@@ -217,7 +219,7 @@ async fn note_with_file_attachment_reads_exchange_directory() {
         )
         .await
         .expect("file-attachment note succeeds");
-    assert_eq!(output["items"][0]["outcome"]["outcome"], json!("success"));
+    assert_eq!(output["outcome"], json!("success"));
 
     // The uploaded multipart must carry the exact file bytes.
     let requests = server.received_requests().await.expect("journal");
@@ -449,16 +451,16 @@ async fn write_response_strips_signed_links() {
         .await
         .expect("create succeeds");
     assert!(
-        output["result"]["ticket"].get("attachments").is_some(),
+        output["data"]["ticket"].get("attachments").is_some(),
         "attachment metadata preserved"
     );
     assert!(
-        output["result"]["ticket"]["attachments"][0]
+        output["data"]["ticket"]["attachments"][0]
             .get("attachment_url")
             .is_none(),
         "signed link must be stripped"
     );
-    assert!(output["result"]["ticket"].get("cloud_files").is_none());
+    assert!(output["data"]["ticket"].get("cloud_files").is_none());
     harness.shutdown().await;
 }
 
@@ -578,14 +580,17 @@ async fn oversized_batch_success_returns_receipts_without_error() {
         )
         .await
         .expect("completed write must never be a retryable failure");
-    // The result carries either the data or a bounded success note.
-    let serialized = serde_json::to_string(&output).expect("serialize");
-    assert!(
-        serialized.contains("completed successfully")
-            || output.get("result").is_some()
-            || output.get("items").is_some(),
-        "non-error result expected: {serialized}"
-    );
+    // The receipt carries the success outcome and its data (which fits the
+    // default budget); a completed write is never reported as failed.
+    assert_eq!(output["outcome"], json!("success"));
+    assert_eq!(output["status"], json!(200));
+    if let Some(data) = output.get("data") {
+        assert_eq!(
+            data["ticket"]["id"],
+            json!(1),
+            "data present whole, never truncated"
+        );
+    }
     harness.shutdown().await;
 }
 
@@ -839,10 +844,11 @@ async fn page_100_full_note_delete_fails_closed() {
 // -- processed-but-response-lost (R3-F08/TS-04) ------------------------------
 
 #[tokio::test]
-async fn processed_but_response_body_too_large_is_unknown_not_rejected() {
+async fn processed_but_response_body_too_large_is_success_with_unavailable_data() {
     // The upstream processes the mutation successfully (HTTP 200) but the
-    // response body exceeds the JSON limit: the outcome is unknown (the
-    // change was applied but the client cannot confirm), not rejected.
+    // response body exceeds the JSON limit: a received 2xx is definitive, so
+    // the receipt reports success with the reason no data is available —
+    // never a rejection and never a retryable error.
     let server = MockServer::start().await;
     let huge: Vec<u8> = vec![b'x'; 17 * 1024 * 1024]; // 17 MiB > 16 MiB JSON limit
     Mock::given(method("POST"))
@@ -851,23 +857,34 @@ async fn processed_but_response_body_too_large_is_unknown_not_rejected() {
         .mount(&server)
         .await;
     let harness = spawn(&server).await;
-    let outcome = harness
+    let output = harness
         .call_tool(
             "ticket_write",
             json!({"action": "create", "fields": {"subject": "test"}}),
         )
-        .await;
-    let error = outcome.expect_err("body-too-large surfaces as a tool error");
-    assert!(error.contains("exceeded"), "{error}");
+        .await
+        .expect("a received 2xx is a non-error success receipt");
+    assert_eq!(output["operation"], json!("create ticket"));
+    assert_eq!(output["outcome"], json!("success"));
+    assert_eq!(output["status"], json!(200));
+    assert!(
+        output["data_unavailable"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "the oversized body must be reported as unavailable data: {output}"
+    );
+    assert!(output.get("data").is_none(), "no data exists to include");
     // The write WAS dispatched (one POST on the wire).
     assert_request_journal(&server, &[("POST", "/api/v2/tickets")]).await;
     harness.shutdown().await;
 }
 
 #[tokio::test]
-async fn processed_but_disconnected_is_unknown_not_success() {
-    // The upstream accepts the write and closes the connection before
-    // sending the response: the outcome is unknown, not success.
+async fn processed_but_disconnected_is_unknown_receipt_not_success() {
+    // The upstream may accept the write and drop the connection before any
+    // response: no status was received, so the outcome is unknown. The
+    // receipt is a non-error result carrying the reason and the reconcile
+    // note — never a silent success.
     let journal = common::RawJournal::start(common::ResponseScript::Abort);
     let api_base: reqwest::Url = format!("http://{}/api/v2", journal.addr).parse().unwrap();
     let config = Config::from_sources(
@@ -900,18 +917,29 @@ async fn processed_but_disconnected_is_unknown_not_success() {
         client,
         server_task,
     };
-    let outcome = harness
+    let output = harness
         .call_tool(
             "ticket_write",
             json!({"action": "create", "fields": {"subject": "disconnected"}}),
         )
-        .await;
-    let error = outcome.expect_err("a disconnected peer must produce an error");
+        .await
+        .expect("an uncertain dispatch is a non-error unknown receipt");
+    assert_eq!(output["outcome"], json!("unknown"));
+    let reason = output["reason"].as_str().expect("bounded reason");
     assert!(
-        error.contains("connect") || error.contains("failed"),
-        "{error}"
+        reason.contains("connect") || reason.contains("failed"),
+        "{reason}"
     );
-    let _ = journal.requests();
+    assert_eq!(
+        output["note"],
+        json!(
+            "do not repeat this operation; reconcile the resource state (read it back) before retrying"
+        )
+    );
+    assert!(output.get("status").is_none(), "no status was received");
+    // The request was dispatched exactly once, with no replay.
+    let requests = journal.requests();
+    assert_eq!(requests.len(), 1, "no replay after disconnect");
     harness.shutdown().await;
 }
 
@@ -968,15 +996,15 @@ async fn oversized_mutation_result_never_becomes_retryable_error() {
             json!({"action": "create", "fields": {"subject": "big"}}),
         )
         .await;
-    // The mutation completed; the result must NOT be an error.
+    // The mutation completed; the result must NOT be an error, and the data
+    // is omitted whole (never truncated) because it cannot fit the budget.
     let output = outcome
         .unwrap_or_else(|e| panic!("a completed mutation must never be a retryable error: {e}"));
-    let serialized = serde_json::to_string(&output).expect("serialize");
+    assert_eq!(output["outcome"], json!("success"));
+    assert_eq!(output["status"], json!(201));
     assert!(
-        serialized.contains("completed successfully")
-            || serialized.contains("spilled")
-            || serialized.contains("result"),
-        "non-error mutation result expected: {serialized}"
+        output.get("data").is_none(),
+        "data that cannot fit is omitted whole: {output}"
     );
     harness.shutdown().await;
 }
@@ -1535,16 +1563,22 @@ async fn direct_put_patch_and_catalog_order_bodies_are_preserved() {
 }
 
 #[tokio::test]
-async fn batch_oversized_upstream_success_is_unknown_not_rejected() {
+async fn batch_oversized_upstream_success_is_success_with_unavailable_data() {
     // A batch where the first PUT succeeds (HTTP 200) but its response body
-    // exceeds the JSON limit: the outcome must be Unknown (processed but
-    // response lost), not Rejected, and the second item must be
-    // not_attempted.
+    // exceeds the JSON limit: a received 2xx is definitive, so the item is a
+    // success with a data-unavailable marker (not unknown, not rejected) and
+    // the batch continues to the second item.
     let server = MockServer::start().await;
     let huge: Vec<u8> = vec![b'x'; 17 * 1024 * 1024]; // 17 MiB > 16 MiB JSON limit
     Mock::given(method("PUT"))
         .and(path("/api/v2/tickets/1"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(huge))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v2/tickets/2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ticket": {"id": 2}})))
+        .expect(1)
         .mount(&server)
         .await;
     let harness = spawn(&server).await;
@@ -1562,8 +1596,25 @@ async fn batch_oversized_upstream_success_is_unknown_not_rejected() {
         .await
         .expect("batch returns receipts despite oversized response");
     let items = output["items"].as_array().expect("receipts");
-    assert_eq!(items[0]["outcome"]["outcome"], json!("unknown"));
-    assert_eq!(items[1]["outcome"]["outcome"], json!("not_attempted"));
-    assert_request_journal(&server, &[("PUT", "/api/v2/tickets/1")]).await;
+    assert_eq!(items[0]["outcome"]["outcome"], json!("success"));
+    assert!(
+        items[0]["outcome"]["data_unavailable"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "the oversized body must be reported as unavailable data: {items:?}"
+    );
+    assert_eq!(items[1]["outcome"]["outcome"], json!("success"));
+    // Explicit totals: both items attempted, both succeeded.
+    assert_eq!(output["total"], json!(2));
+    assert_eq!(output["attempted"], json!(2));
+    assert_eq!(output["succeeded"], json!(2));
+    assert_eq!(output["rejected"], json!(0));
+    assert_eq!(output["unknown"], json!(0));
+    assert_eq!(output["not_attempted"], json!(0));
+    assert_request_journal(
+        &server,
+        &[("PUT", "/api/v2/tickets/1"), ("PUT", "/api/v2/tickets/2")],
+    )
+    .await;
     harness.shutdown().await;
 }

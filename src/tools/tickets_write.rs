@@ -4,24 +4,27 @@
 //! (private notes, single or batch), `ticket_note_delete` (verified),
 //! `ticket_reply` (public), `ticket_task_write`, and `ticket_task_delete`.
 //!
-//! Batch semantics: 1..=25 items, every input prevalidated (including
-//! bounded attachment content) before the first dispatch; items execute in
-//! order; `continue_on_error` (default true) applies only to item-level
-//! upstream rejections — auth, permission, throttling, systemic, and
-//! uncertain outcomes always stop. Ordered receipts carry index, ticket ID,
-//! outcome (success/rejected/unknown/not_attempted) and bounded errors. No
-//! rollback, no replay; transport ambiguity is reported as unknown, never as
-//! success.
+//! Every submitted mutation returns a receipt (see `tools::receipt`): a
+//! definitive success (with response data when it fits the budget), an
+//! item-level rejection, or an unknown outcome the caller must reconcile
+//! before retrying. Batch semantics: 1..=25 items, every input prevalidated
+//! (including bounded attachment content) before the first dispatch; items
+//! execute in order; `continue_on_error` (default true) applies only to
+//! item-level upstream rejections — auth, permission, throttling, systemic,
+//! and uncertain outcomes always stop. Ordered batch receipts carry index,
+//! ticket ID, a flat outcome object, and explicit outcome counts. No
+//! rollback, no replay; transport ambiguity is reported as unknown, never
+//! as success.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use rmcp::model::JsonObject;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use crate::error::{Error, FieldError};
-use crate::http::ApiResponse;
+use crate::error::Error;
 use crate::limits::{BINARY_AGGREGATE_LIMIT, INLINE_ATTACHMENT_LIMIT, MAX_BATCH_ITEMS};
+use crate::tools::receipt;
 use crate::tools::{ToolContext, ToolDef, parse_args, schema_of};
 
 /// One attachment for a note or reply: inline base64 bytes or a file inside
@@ -343,237 +346,6 @@ pub(crate) fn require_object(
     })
 }
 
-use serde_json::Map;
-
-/// One ordered batch receipt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BatchReceipt {
-    pub index: usize,
-    pub ticket_id: u64,
-    pub outcome: BatchOutcome,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BatchOutcome {
-    /// Definitive upstream success (including 204).
-    Success,
-    /// Definitive item-level rejection with sanitized details.
-    Rejected {
-        status: u16,
-        details: Vec<FieldError>,
-    },
-    /// The outcome is not known (transport failure, timeout, disconnect).
-    Unknown { reason: String },
-    /// Never dispatched because an earlier item stopped the batch.
-    NotAttempted,
-}
-
-impl BatchOutcome {
-    fn to_value(&self) -> Value {
-        match self {
-            BatchOutcome::Success => json_outcome("success"),
-            BatchOutcome::Rejected { status, details } => {
-                let mut outcome = json_outcome("rejected");
-                outcome["status"] = Value::from(*status);
-                if !details.is_empty() {
-                    let detail_values: Vec<Value> = details
-                        .iter()
-                        .map(|detail| {
-                            serde_json::json!({
-                                "field": detail.field,
-                                "message": detail.message,
-                                "code": detail.code,
-                            })
-                        })
-                        .collect();
-                    outcome["details"] = Value::Array(detail_values);
-                }
-                outcome
-            }
-            BatchOutcome::Unknown { reason } => {
-                let mut outcome = json_outcome("unknown");
-                outcome["reason"] = Value::from(reason.clone());
-                outcome
-            }
-            BatchOutcome::NotAttempted => json_outcome("not_attempted"),
-        }
-    }
-}
-
-fn json_outcome(label: &str) -> Value {
-    let mut map = Map::new();
-    map.insert("outcome".to_owned(), Value::from(label));
-    Value::Object(map)
-}
-
-/// Render ordered batch receipts, preserving every item's status.
-///
-/// If detailed rejection errors would make the receipt exceed the response
-/// budget, details are dropped but every item's index, ticket_id and outcome
-/// label are retained (a compact all-item receipt always fits the minimum
-/// supported budget: 25 items × ~80 bytes ≈ 2 KB < 16,384).
-pub fn batch_receipts(receipts: &[BatchReceipt], total: usize, budget: usize) -> Value {
-    let build = |include_details: bool| -> Value {
-        let items: Vec<Value> = receipts
-            .iter()
-            .map(|receipt| {
-                let mut entry = serde_json::json!({
-                    "index": receipt.index,
-                    "ticket_id": receipt.ticket_id,
-                    "outcome": receipt.outcome.to_value(),
-                });
-                if !include_details
-                    && let Some(details) =
-                        entry.get_mut("outcome").and_then(|o| o.get_mut("details"))
-                {
-                    *details = Value::Null;
-                }
-                entry
-            })
-            .collect();
-        serde_json::json!({
-            "items": items,
-            "total": total,
-            "completed": receipts.len(),
-        })
-    };
-    let with_details = build(true);
-    if let Ok(measured) = crate::result_budget::measured_result(&with_details)
-        && measured.1 <= budget
-    {
-        return with_details;
-    }
-    build(false)
-}
-
-/// Execute one ordered batch. `attempt` runs item `index`; it returns the
-/// definitive outcome for that item, or Err for stop-conditions (the current
-/// item is then recorded Unknown with the sanitized reason).
-async fn run_batch<T, F, Fut>(
-    items: &[T],
-    continue_on_error: bool,
-    budget: usize,
-    mut attempt: F,
-) -> Result<Vec<BatchReceipt>, Error>
-where
-    F: FnMut(usize, &T) -> Fut,
-    Fut: std::future::Future<Output = Result<BatchOutcome, Error>>,
-{
-    if items.is_empty() || items.len() > MAX_BATCH_ITEMS {
-        return Err(Error::InvalidParameter {
-            name: "batch",
-            reason: format!("batch size must be 1..={MAX_BATCH_ITEMS}"),
-        });
-    }
-    // Preflight: construct and measure a worst-case compact receipt (every
-    // item with a bounded unknown-outcome reason and a maximum-length ID) to
-    // verify it fits the budget before any dispatch.
-    let worst_case: Vec<BatchReceipt> = items
-        .iter()
-        .enumerate()
-        .map(|(index, _)| BatchReceipt {
-            index,
-            ticket_id: crate::limits::MAX_ID,
-            outcome: BatchOutcome::Unknown {
-                reason: "w".repeat(crate::limits::MAX_SANITIZED_TEXT),
-            },
-        })
-        .collect();
-    let worst_receipt = serde_json::json!({
-        "items": worst_case.iter().map(|r| serde_json::json!({
-            "index": r.index, "ticket_id": r.ticket_id, "outcome": r.outcome.to_value(),
-        })).collect::<Vec<_>>(),
-        "total": items.len(),
-        "completed": items.len(),
-    });
-    let (_, measured) = crate::result_budget::measured_result(&worst_receipt)?;
-    if measured > budget {
-        return Err(Error::InvalidParameter {
-            name: "batch",
-            reason: format!(
-                "the batch receipt ({measured} bytes) cannot fit the response budget ({budget}); reduce the batch size"
-            ),
-        });
-    }
-    let mut receipts = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
-        match attempt(index, item).await {
-            Ok(outcome) => {
-                let stop = matches!(outcome, BatchOutcome::Unknown { .. });
-                receipts.push(BatchReceipt {
-                    index,
-                    ticket_id: 0,
-                    outcome,
-                });
-                if stop
-                    || (!continue_on_error
-                        && matches!(
-                            receipts.last().map(|r| &r.outcome),
-                            Some(BatchOutcome::Rejected { .. })
-                        ))
-                {
-                    break;
-                }
-            }
-            Err(error) => {
-                // Stop-condition: record unknown for this item, mark the rest
-                // not attempted, and stop. The sanitized error message is
-                // bounded by the error display.
-                receipts.push(BatchReceipt {
-                    index,
-                    ticket_id: 0,
-                    outcome: BatchOutcome::Unknown {
-                        reason: crate::error::sanitize_text(
-                            &error.to_string(),
-                            crate::limits::MAX_SANITIZED_TEXT,
-                        ),
-                    },
-                });
-                break;
-            }
-        }
-    }
-    Ok(receipts)
-}
-
-/// Fill ticket IDs and not-attempted tails into receipts.
-fn finalize_receipts(mut receipts: Vec<BatchReceipt>, ids: &[u64]) -> Vec<BatchReceipt> {
-    for (receipt, id) in receipts.iter_mut().zip(ids) {
-        receipt.ticket_id = *id;
-    }
-    while receipts.len() < ids.len() {
-        receipts.push(BatchReceipt {
-            index: receipts.len(),
-            ticket_id: ids[receipts.len()],
-            outcome: BatchOutcome::NotAttempted,
-        });
-    }
-    receipts
-}
-
-/// Classify one write response into a batch outcome.
-fn classify_write(api: ApiResponse) -> BatchOutcome {
-    if api.status < 300 {
-        BatchOutcome::Success
-    } else if api.status == 408 {
-        // HTTP 408 (request timeout): the upstream may have processed the
-        // mutation before timing out; the outcome is uncertain.
-        BatchOutcome::Unknown {
-            reason: "upstream returned HTTP 408; the change may or may not have been applied"
-                .to_owned(),
-        }
-    } else if api.is_item_level_rejection() {
-        BatchOutcome::Rejected {
-            status: api.status,
-            details: crate::http::validation_details(api.value.as_ref()),
-        }
-    } else {
-        BatchOutcome::Unknown {
-            reason: format!("upstream status {}", api.status),
-        }
-    }
-}
-
 async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
     let params: TicketWriteParams = parse_args("ticket_write", args)?;
     match params.action.as_str() {
@@ -606,7 +378,7 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
             {
                 body.insert("workspace_id".to_owned(), Value::from(workspace));
             }
-            let api = ctx
+            let response = ctx
                 .client
                 .send_json(
                     reqwest::Method::POST,
@@ -614,8 +386,8 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                     &[],
                     Some(&Value::Object(body)),
                 )
-                .await?;
-            write_result(api, "create ticket")
+                .await;
+            receipt::single_receipt("create ticket", response, ctx.budget)
         }
         "update" => {
             let ticket_id = params
@@ -630,7 +402,7 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                 "ticket_write update",
             )?;
             // Partial update: only the provided fields are sent.
-            let api = ctx
+            let response = ctx
                 .client
                 .send_json(
                     reqwest::Method::PUT,
@@ -638,8 +410,8 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                     &[],
                     Some(&Value::Object(fields)),
                 )
-                .await?;
-            write_result(api, "update ticket")
+                .await;
+            receipt::single_receipt("update ticket", response, ctx.budget)
         }
         "batch_update" => {
             let items = params.tickets.unwrap_or_default();
@@ -661,7 +433,7 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
             }
             let ids: Vec<u64> = prepared.iter().map(|(id, _)| *id).collect();
             let continue_on_error = params.continue_on_error.unwrap_or(true);
-            let receipts = run_batch(
+            let receipts = receipt::run_batch(
                 &prepared,
                 continue_on_error,
                 ctx.budget,
@@ -677,15 +449,14 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                                 &[],
                                 Some(&fields),
                             )
-                            .await
-                            .map_err(stop_error)?;
-                        Ok(classify_write(api))
+                            .await?;
+                        Ok(receipt::classify_response(api))
                     }
                 },
             )
             .await?;
-            let receipts = finalize_receipts(receipts, &ids);
-            Ok(batch_receipts(&receipts, ids.len(), ctx.budget))
+            let receipts = receipt::finalize_receipts(receipts, &ids);
+            Ok(receipt::batch_receipts(&receipts, ids.len(), ctx.budget))
         }
         "add_requested_items" => {
             let ticket_id = params
@@ -696,7 +467,7 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                 .items
                 .ok_or(Error::MissingParameter { name: "items" })?;
             require_object(&items, "ticket_write add_requested_items")?;
-            let api = ctx
+            let response = ctx
                 .client
                 .send_json(
                     reqwest::Method::POST,
@@ -704,8 +475,8 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                     &[],
                     Some(&items),
                 )
-                .await?;
-            write_result(api, "add requested items")
+                .await;
+            receipt::single_receipt("add requested items", response, ctx.budget)
         }
         "update_requested_item" => {
             let ticket_id = params
@@ -722,7 +493,7 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
             require_object(&fields, "ticket_write update_requested_item")?;
             // The instance is addressed by the requested_item_id, never the
             // catalog item ID.
-            let api = ctx
+            let response = ctx
                 .client
                 .send_json(
                     reqwest::Method::PUT,
@@ -735,8 +506,8 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                     &[],
                     Some(&fields),
                 )
-                .await?;
-            write_result(api, "update requested item")
+                .await;
+            receipt::single_receipt("update requested item", response, ctx.budget)
         }
         other => Err(Error::InvalidParameter {
             name: "action",
@@ -747,36 +518,10 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
     }
 }
 
-/// Map a definitive write response to a bounded result value.
-fn write_result(api: ApiResponse, label: &'static str) -> Result<Value, Error> {
-    if api.status < 300 {
-        match api.value {
-            Some(mut value) => {
-                crate::tools::projection::strip_signed_links(&mut value);
-                Ok(value)
-            }
-            None => Ok(serde_json::json!({ "status": api.status })),
-        }
-    } else if api.is_item_level_rejection() {
-        Err(Error::ValidationFailed {
-            status: api.status,
-            details: crate::http::validation_details(api.value.as_ref()),
-        })
-    } else {
-        Err(Error::Upstream { status: api.status })
-    }
-    .map(|value| serde_json::json!({ "operation": label, "result": value }))
-}
-
-/// Errors that must stop a batch and mark the current item unknown.
-fn stop_error(error: Error) -> Error {
-    error
-}
-
 async fn ticket_delete(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
     let params: TicketDeleteParams = parse_args("ticket_delete", args)?;
     check_id("ticket_id", params.ticket_id)?;
-    let api = ctx
+    let response = ctx
         .client
         .send_json(
             reqwest::Method::DELETE,
@@ -784,8 +529,8 @@ async fn ticket_delete(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Resul
             &[],
             None,
         )
-        .await?;
-    write_result(api, "delete ticket")
+        .await;
+    receipt::single_receipt("delete ticket", response, ctx.budget)
 }
 
 /// Build the multipart form for a note or reply.
@@ -853,23 +598,30 @@ async fn ticket_note(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
         });
     }
     let segments = ["tickets", &params.ticket_id.to_string(), "notes"];
+    // A single note is a single mutation: one receipt, not a batch.
+    if bodies.len() == 1 {
+        let response = ctx
+            .client
+            .send_multipart(&segments, &[], note_form(&bodies[0], &attachments, true))
+            .await;
+        return receipt::single_receipt("add note", response, ctx.budget);
+    }
     let ids: Vec<u64> = vec![params.ticket_id; bodies.len()];
     let continue_on_error = params.continue_on_error.unwrap_or(true);
-    let receipts = run_batch(&bodies, continue_on_error, ctx.budget, |_index, body| {
+    let receipts = receipt::run_batch(&bodies, continue_on_error, ctx.budget, |_index, body| {
         let body = body.clone();
         let attachments = attachments.clone();
         async move {
             let api = ctx
                 .client
                 .send_multipart(&segments, &[], note_form(&body, &attachments, true))
-                .await
-                .map_err(stop_error)?;
-            Ok(classify_write(api))
+                .await?;
+            Ok(receipt::classify_response(api))
         }
     })
     .await?;
-    let receipts = finalize_receipts(receipts, &ids);
-    Ok(batch_receipts(&receipts, ids.len(), ctx.budget))
+    let receipts = receipt::finalize_receipts(receipts, &ids);
+    Ok(receipt::batch_receipts(&receipts, ids.len(), ctx.budget))
 }
 
 async fn ticket_note_delete(
@@ -966,7 +718,7 @@ async fn ticket_note_delete(
             ),
         });
     }
-    let api = ctx
+    let response = ctx
         .client
         .send_json(
             reqwest::Method::DELETE,
@@ -974,8 +726,8 @@ async fn ticket_note_delete(
             &[],
             None,
         )
-        .await?;
-    write_result(api, "delete note")
+        .await;
+    receipt::single_receipt("delete note", response, ctx.budget)
 }
 
 async fn ticket_reply(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
@@ -988,15 +740,15 @@ async fn ticket_reply(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
         });
     }
     let attachments = resolve_attachments(ctx, &params.attachments).await?;
-    let api = ctx
+    let response = ctx
         .client
         .send_multipart(
             &["tickets", &params.ticket_id.to_string(), "reply"],
             &[],
             note_form(&params.body, &attachments, false),
         )
-        .await?;
-    write_result(api, "send reply")
+        .await;
+    receipt::single_receipt("send reply", response, ctx.budget)
 }
 
 async fn ticket_task_write(
@@ -1008,7 +760,7 @@ async fn ticket_task_write(
     let fields = require_object(&params.fields, "ticket_task_write")?;
     match params.action.as_str() {
         "create" => {
-            let api = ctx
+            let response = ctx
                 .client
                 .send_json(
                     reqwest::Method::POST,
@@ -1016,15 +768,15 @@ async fn ticket_task_write(
                     &[],
                     Some(&Value::Object(fields)),
                 )
-                .await?;
-            write_result(api, "create task")
+                .await;
+            receipt::single_receipt("create task", response, ctx.budget)
         }
         "update" => {
             let task_id = params
                 .task_id
                 .ok_or(Error::MissingParameter { name: "task_id" })?;
             check_id("task_id", task_id)?;
-            let api = ctx
+            let response = ctx
                 .client
                 .send_json(
                     reqwest::Method::PUT,
@@ -1037,8 +789,8 @@ async fn ticket_task_write(
                     &[],
                     Some(&Value::Object(fields)),
                 )
-                .await?;
-            write_result(api, "update task")
+                .await;
+            receipt::single_receipt("update task", response, ctx.budget)
         }
         other => Err(Error::InvalidParameter {
             name: "action",
@@ -1054,7 +806,7 @@ async fn ticket_task_delete(
     let params: TicketTaskDeleteParams = parse_args("ticket_task_delete", args)?;
     check_id("ticket_id", params.ticket_id)?;
     check_id("task_id", params.task_id)?;
-    let api = ctx
+    let response = ctx
         .client
         .send_json(
             reqwest::Method::DELETE,
@@ -1067,6 +819,6 @@ async fn ticket_task_delete(
             &[],
             None,
         )
-        .await?;
-    write_result(api, "delete task")
+        .await;
+    receipt::single_receipt("delete task", response, ctx.budget)
 }

@@ -14,6 +14,7 @@ pub mod direct;
 pub mod organization;
 pub mod people;
 pub mod projection;
+pub mod receipt;
 pub mod tickets;
 pub mod tickets_write;
 use std::collections::HashSet;

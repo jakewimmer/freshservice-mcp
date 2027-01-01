@@ -51,8 +51,10 @@ async fn ticket_create_maps_to_documented_post() {
         )
         .await
         .expect("create succeeds");
-    assert_eq!(output["result"]["ticket"]["id"], json!(1));
+    assert_eq!(output["data"]["ticket"]["id"], json!(1));
     assert_eq!(output["operation"], json!("create ticket"));
+    assert_eq!(output["outcome"], json!("success"));
+    assert_eq!(output["status"], json!(201));
     assert_request_journal(&server, &[("POST", "/api/v2/tickets")]).await;
     harness.shutdown().await;
 }
@@ -76,7 +78,7 @@ async fn partial_update_sends_only_provided_fields() {
         )
         .await
         .expect("update succeeds");
-    assert_eq!(output["result"]["ticket"]["status"], json!(4));
+    assert_eq!(output["data"]["ticket"]["status"], json!(4));
     // The PUT body carried exactly the provided field.
     let received = server.received_requests().await.expect("journal").remove(0);
     let body: Value = serde_json::from_slice(&received.body).expect("JSON body");
@@ -410,7 +412,7 @@ async fn task_writes_and_delete_map_to_documented_routes() {
         )
         .await
         .expect("create task");
-    assert_eq!(created["result"]["task"]["id"], json!(8));
+    assert_eq!(created["data"]["task"]["id"], json!(8));
     let updated = harness
         .call_tool(
             "ticket_task_write",
@@ -418,7 +420,7 @@ async fn task_writes_and_delete_map_to_documented_routes() {
         )
         .await
         .expect("update task");
-    assert_eq!(updated["result"]["task"]["status"], json!(3));
+    assert_eq!(updated["data"]["task"]["status"], json!(3));
     harness
         .call_tool("ticket_task_delete", json!({"ticket_id": 3, "task_id": 8}))
         .await
@@ -514,7 +516,8 @@ async fn direct_write_and_delete_map_to_documented_verbs() {
         )
         .await
         .expect("api_write POST");
-    assert_eq!(created["product"]["id"], json!(1));
+    assert_eq!(created["data"]["product"]["id"], json!(1));
+    assert_eq!(created["outcome"], json!("success"));
     harness
         .call_tool("api_delete", json!({"path": "products/1"}))
         .await
@@ -571,7 +574,9 @@ async fn catalog_order_maps_to_place_request_route() {
         )
         .await
         .expect("catalog order succeeds");
-    assert_eq!(output["service_request"]["display_id"], json!(9001));
+    assert_eq!(output["data"]["service_request"]["display_id"], json!(9001));
+    assert_eq!(output["operation"], json!("place catalog order"));
+    assert_eq!(output["outcome"], json!("success"));
     assert_request_journal(
         &server,
         &[("POST", "/api/v2/service_catalog/items/8/place_request")],

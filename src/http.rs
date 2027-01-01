@@ -27,13 +27,18 @@ use crate::limits::{
     OPERATION_DEADLINE,
 };
 
-/// One completed upstream response: status, optional parsed JSON body, and
-/// rate-limit metadata when the upstream supplied it.
+/// One completed upstream response: status, optional parsed JSON body, rate
+/// limit metadata when the upstream supplied it, and a marker for why no
+/// parsed data is available when the status was still received (malformed,
+/// oversized, truncated, or stalled body). For mutations a received status is
+/// definitive; the marker reports the data problem without turning a
+/// confirmed write into an error.
 #[derive(Debug, Clone)]
 pub struct ApiResponse {
     pub status: u16,
     pub value: Option<Value>,
     pub rate_limit: Option<RateLimitInfo>,
+    pub data_unavailable: Option<&'static str>,
 }
 
 impl ApiResponse {
@@ -191,6 +196,7 @@ impl TenantClient {
             .await
             .map_err(|_| Error::ClientInit)?;
         let deadline = self.deadline;
+        let started = std::time::Instant::now();
         let future = async {
             let request = self
                 .http
@@ -199,14 +205,21 @@ impl TenantClient {
                 .header(ACCEPT, "application/json")
                 .multipart(form);
             let response = request.send().await.map_err(|_| Error::Connect)?;
-            let rate_limit = rate_limit_from(response.headers());
-            let status = response.status().as_u16();
-            match status {
+            match response.status().as_u16() {
                 401 => Err(Error::Unauthorized),
                 403 => Err(Error::Forbidden),
-                429 => Err(Error::RateLimited { info: rate_limit }),
-                300..=399 => Err(Error::UnexpectedRedirect { status }),
-                _ => self.finish(response).await,
+                429 => Err(Error::RateLimited {
+                    info: rate_limit_from(response.headers()),
+                }),
+                300..=399 => Err(Error::UnexpectedRedirect {
+                    status: response.status().as_u16(),
+                }),
+                _ => {
+                    let rate_limit = rate_limit_from(response.headers());
+                    let status = response.status().as_u16();
+                    let remaining = deadline.checked_sub(started.elapsed()).unwrap_or_default();
+                    self.finish(response, status, rate_limit, remaining).await
+                }
             }
         };
         tokio::time::timeout(deadline, future)
@@ -249,9 +262,11 @@ impl TenantClient {
 
     /// Execute one authenticated request end to end under a single deadline:
     /// connection, response status classification, and the full bounded body
-    /// read all complete inside the per-operation deadline or the operation
-    /// fails as a timeout. The concurrency permit is held across the whole
-    /// operation, bounding simultaneous transfers.
+    /// read all complete inside the per-operation deadline. The concurrency
+    /// permit is held across the whole operation, bounding simultaneous
+    /// transfers. A status received before the deadline is definitive even
+    /// when the body is not: body-phase failures mark data unavailable
+    /// instead of failing the response.
     async fn execute(
         &self,
         method: Method,
@@ -264,54 +279,99 @@ impl TenantClient {
             .acquire_owned()
             .await
             .map_err(|_| Error::ClientInit)?;
+        let started = std::time::Instant::now();
         let deadline = self.deadline;
-        let future = async {
+        // Phase one: send and receive the response head. No status means the
+        // dispatch outcome is unknown, so this phase keeps erroring; auth,
+        // throttle, and redirect statuses are transport-level stop
+        // conditions and stay errors for every caller.
+        let response = tokio::time::timeout(deadline, async {
             let request = self.prepare(method, url, body);
             let response = request.send().await.map_err(|_| Error::Connect)?;
-            let rate_limit = rate_limit_from(response.headers());
-            let status = response.status().as_u16();
-            match status {
+            match response.status().as_u16() {
                 401 => Err(Error::Unauthorized),
                 403 => Err(Error::Forbidden),
-                429 => Err(Error::RateLimited { info: rate_limit }),
-                300..=399 => Err(Error::UnexpectedRedirect { status }),
-                _ => self.finish(response).await,
+                429 => Err(Error::RateLimited {
+                    info: rate_limit_from(response.headers()),
+                }),
+                300..=399 => Err(Error::UnexpectedRedirect {
+                    status: response.status().as_u16(),
+                }),
+                _ => Ok(response),
             }
-        };
-        tokio::time::timeout(deadline, future)
-            .await
-            .map_err(|_| Error::Timeout)?
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
+        let rate_limit = rate_limit_from(response.headers());
+        let status = response.status().as_u16();
+        // Phase two: the bounded body read under the remaining deadline. A
+        // body-phase failure never discards a received status.
+        let remaining = deadline.checked_sub(started.elapsed()).unwrap_or_default();
+        self.finish(response, status, rate_limit, remaining).await
     }
 
     /// Read the response body under the JSON limit and parse it when present.
     ///
     /// Non-2xx bodies are read too, but only their sanitized field-level
     /// validation details ever leave this module; raw bodies are dropped.
-    async fn finish(&self, response: Response) -> Result<ApiResponse, Error> {
-        let status = response.status().as_u16();
-        let rate_limit = rate_limit_from(response.headers());
-        let bytes = self
-            .read_limited(response, self.json_limit, crate::error::BodyKind::Json)
-            .await?;
+    /// Body-phase problems (oversized, truncated, stalled past the deadline,
+    /// malformed JSON) mark data unavailable and keep the received status.
+    async fn finish(
+        &self,
+        response: Response,
+        status: u16,
+        rate_limit: Option<RateLimitInfo>,
+        remaining: Duration,
+    ) -> Result<ApiResponse, Error> {
+        let unavailable = |reason: &'static str, rate_limit: Option<RateLimitInfo>| ApiResponse {
+            status,
+            value: None,
+            rate_limit,
+            data_unavailable: Some(reason),
+        };
+        let bytes = match tokio::time::timeout(
+            remaining,
+            self.read_limited(response, self.json_limit, crate::error::BodyKind::Json),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => {
+                return Ok(unavailable(
+                    "the response body could not be read",
+                    rate_limit,
+                ));
+            }
+            Err(_) => {
+                return Ok(unavailable(
+                    "the response body was not received before the deadline",
+                    rate_limit,
+                ));
+            }
+        };
         let value = if bytes.is_empty() {
             None
         } else {
             match serde_json::from_slice::<Value>(&bytes) {
                 Ok(value) => Some(value),
                 // Non-JSON error bodies still carry a usable status; success
-                // bodies must parse.
-                Err(error) if (400..600).contains(&status) => {
+                // bodies must parse but a malformed body is a data problem,
+                // never a lost mutation.
+                Err(error) => {
                     tracing::debug!(target: "freshservice_mcp::http",
-                        "unparsable error body (HTTP {status}): {error}");
-                    None
+                        "unparsable response body (HTTP {status}): {error}");
+                    return Ok(unavailable(
+                        "the response body did not parse as JSON",
+                        rate_limit,
+                    ));
                 }
-                Err(_) => return Err(Error::MalformedJson),
             }
         };
         Ok(ApiResponse {
             status,
             value,
             rate_limit,
+            data_unavailable: None,
         })
     }
 
@@ -443,11 +503,23 @@ pub fn binary_aggregate_limit() -> usize {
 /// No redirects, no proxies, no cookies; TLS via rustls; bounded connect
 /// time. The transport configuration is identical everywhere so a hostile
 /// upstream can never negotiate a more permissive path.
+///
+/// Write-replay safety: reqwest retries protocol NACKs by default, and
+/// hyper-util's legacy client replays a request canceled before its
+/// response on a REUSED pooled connection (retry_canceled_requests defaults
+/// to true, with no reqwest pass-through in 0.13.6) — including
+/// POST/PUT/PATCH/DELETE. Both are disabled here: `retry(never())` turns
+/// off NACK retries, and holding no idle connections removes the
+/// reused-connection path the replay rides on, so every request dials its
+/// own connection. This is the documented practical mitigation, not a
+/// formal guarantee that every conceivable transport replay is off.
 pub fn client_builder() -> reqwest::ClientBuilder {
     Client::builder()
         .redirect(Policy::none())
         .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT)
+        .retry(reqwest::retry::never())
+        .pool_max_idle_per_host(0)
 }
 
 /// Derive the fixed API base URL from a validated tenant origin.
@@ -696,6 +768,7 @@ mod tests {
             status: 200,
             value: None,
             rate_limit: None,
+            data_unavailable: None,
         };
         assert!(!ok.is_item_level_rejection());
         for status in [400, 404, 409, 422] {
@@ -703,6 +776,7 @@ mod tests {
                 status,
                 value: None,
                 rate_limit: None,
+                data_unavailable: None,
             };
             assert!(rejected.is_item_level_rejection(), "HTTP {status}");
         }

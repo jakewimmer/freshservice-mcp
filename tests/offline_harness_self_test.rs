@@ -181,9 +181,12 @@ async fn chunked_body_without_content_length_is_capped() {
     .await;
     let inner = outcome.expect("must not hang without Content-Length");
     let error = inner.expect_err("an over-limit body must fail");
+    // A received 2xx is definitive: the body-phase size failure marks the
+    // data unavailable instead of failing the response, and the read path
+    // surfaces that as a malformed-JSON error (no usable body exists).
     assert!(
-        matches!(error, freshservice_mcp::error::Error::BodyTooLarge { .. }),
-        "expected BodyTooLarge, got {error}"
+        matches!(error, freshservice_mcp::error::Error::MalformedJson),
+        "expected MalformedJson for an over-limit 2xx body, got {error}"
     );
     let _ = journal.requests();
 }
@@ -213,10 +216,13 @@ async fn stalled_body_after_headers_hits_the_operation_deadline() {
     .await;
     let elapsed = started.elapsed();
     let inner = outcome.expect("the client deadline must end the operation");
-    let error = inner.expect_err("a stalled body must fail as a timeout");
+    let error = inner.expect_err("a stalled body must fail the read");
+    // The deadline fires in the body phase; because 2xx headers were
+    // received the response stays a success with unavailable data, which
+    // the read path surfaces as a malformed-JSON error (no usable body).
     assert!(
-        matches!(error, freshservice_mcp::error::Error::Timeout),
-        "expected Timeout, got {error}"
+        matches!(error, freshservice_mcp::error::Error::MalformedJson),
+        "expected MalformedJson for a stalled 2xx body, got {error}"
     );
     assert!(
         elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(10),

@@ -84,12 +84,13 @@ pub fn tool_defs() -> Vec<ToolDef> {
             name: "api_write",
             category: crate::config::Category::ApiWrite,
             description: "Perform one POST, PUT, or PATCH with a JSON body against the fixed \
-             Freshservice v2 API using a tenant-relative path. Returns bounded native JSON \
-             when the upstream supplies a body; oversized write results are compacted to \
-             status and identifiers rather than spilled. No multipart or filesystem input; \
-             the body is placed exactly as provided. DESTRUCTIVE AND PUBLIC EFFECTS ARE \
-             POSSIBLE irrespective of the verb: this can create, modify, or publish tenant \
-             data visible to other agents and requesters.",
+             Freshservice v2 API using a tenant-relative path. Returns a mutation receipt: \
+             success with the native JSON response when it fits the budget, an item-level \
+             rejection with sanitized field details, or an unknown outcome the caller must \
+             reconcile (read the resource back) before retrying. No multipart or filesystem \
+             input; the body is placed exactly as provided. DESTRUCTIVE AND PUBLIC EFFECTS \
+             ARE POSSIBLE irrespective of the verb: this can create, modify, or publish \
+             tenant data visible to other agents and requesters.",
             read_only: false,
             destructive: true,
             idempotent: false,
@@ -193,27 +194,6 @@ fn write_segments(path: &str) -> Result<Vec<&str>, Error> {
     validate_relative_path(path)
 }
 
-/// Map a write response to bounded result data; oversized write results are
-/// compacted to status rather than spilled.
-fn write_value(api: crate::http::ApiResponse) -> Result<Value, Error> {
-    if api.status < 300 {
-        match api.value {
-            Some(mut value) => {
-                crate::tools::projection::strip_signed_links(&mut value);
-                Ok(value)
-            }
-            None => Ok(serde_json::json!({ "status": api.status })),
-        }
-    } else if api.is_item_level_rejection() {
-        Err(Error::ValidationFailed {
-            status: api.status,
-            details: crate::http::validation_details(api.value.as_ref()),
-        })
-    } else {
-        Err(Error::Upstream { status: api.status })
-    }
-}
-
 async fn api_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
     let params: ApiWriteParams = parse_args("api_write", args)?;
     let method = match params.method.to_ascii_uppercase().as_str() {
@@ -245,11 +225,11 @@ async fn api_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Va
         .iter()
         .map(|pair| (pair.name.clone(), pair.value.clone()))
         .collect::<Vec<_>>();
-    let api = ctx
+    let response = ctx
         .client
         .send_json(method, &segments, &query, Some(&params.body))
-        .await?;
-    write_value(api)
+        .await;
+    crate::tools::receipt::single_receipt("api_write", response, ctx.budget)
 }
 
 async fn api_delete(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
@@ -266,11 +246,11 @@ async fn api_delete(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<V
         .iter()
         .map(|pair| (pair.name.clone(), pair.value.clone()))
         .collect::<Vec<_>>();
-    let api = ctx
+    let response = ctx
         .client
         .send_json(reqwest::Method::DELETE, &segments, &query, None)
-        .await?;
-    write_value(api)
+        .await;
+    crate::tools::receipt::single_receipt("api_delete", response, ctx.budget)
 }
 
 #[cfg(test)]

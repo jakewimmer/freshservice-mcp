@@ -101,7 +101,7 @@ async fn catalog_order(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Resul
         });
     }
     let request = require_object(&params.request, "catalog_order")?;
-    let api = ctx
+    let response = ctx
         .client
         .send_json(
             reqwest::Method::POST,
@@ -114,23 +114,8 @@ async fn catalog_order(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Resul
             &[],
             Some(&Value::Object(request)),
         )
-        .await?;
-    if api.status < 300 {
-        match api.value {
-            Some(mut value) => {
-                crate::tools::projection::strip_signed_links(&mut value);
-                Ok(value)
-            }
-            None => Ok(serde_json::json!({ "status": api.status })),
-        }
-    } else if api.is_item_level_rejection() {
-        Err(Error::ValidationFailed {
-            status: api.status,
-            details: crate::http::validation_details(api.value.as_ref()),
-        })
-    } else {
-        Err(Error::Upstream { status: api.status })
-    }
+        .await;
+    crate::tools::receipt::single_receipt("place catalog order", response, ctx.budget)
 }
 
 fn check_id(name: &'static str, value: u64) -> Result<u64, Error> {
