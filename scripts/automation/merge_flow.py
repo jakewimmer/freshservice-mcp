@@ -249,7 +249,7 @@ def _resume_from_marker(api: GitHubApi, pr_number: int, poll_kwargs: dict, regis
     # Re-verify the merged diff as a Cargo dependency update: the provenance
     # guarantee must hold for the resume path exactly as it did pre-merge.
     try:
-        files = api.get(f"/pulls/{pr_number}/files")
+        files = api.get_all_pages(f"/pulls/{pr_number}/files")
         main_toml = api.get_contents("main", "Cargo.toml") or ""
         main_lock = api.get_contents("main", "Cargo.lock") or ""
         if eligibility.classify_cargo(files, main_toml, main_lock, registry_lookup) != "cargo":

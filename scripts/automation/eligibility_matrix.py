@@ -63,15 +63,6 @@ def decide(fake: fg.FakeGitHub, number: int, **kwargs) -> eligibility.Verdict:
     )
 
 
-def expect_reject(name: str, failures: list[str], fake: fg.FakeGitHub, number: int, needle: str, **kwargs) -> None:
-    try:
-        verdict = decide(fake, number, **kwargs)
-        failures.append(f"{name}: expected rejection, got {verdict}")
-    except eligibility.Rejected as error:
-        if needle not in str(error):
-            failures.append(f"{name}: rejection lacks {needle!r}: {error}")
-
-
 def journal_writes(fake: fg.FakeGitHub) -> list[dict]:
     writes = {"POST", "PUT", "PATCH", "DELETE"}
     return [entry for entry in fake.journal if entry["method"] in writes]
