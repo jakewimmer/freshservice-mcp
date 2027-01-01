@@ -165,3 +165,7 @@ All tests run completely offline using loopback HTTP journals, controlled TLS pe
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+
+## Eligibility smoke marker
+
+This branch exists only to give the hosted Dependabot-merge workflow a real, ineligible pull request for its non-mutating hosted eligibility smoke. It is never merged.
