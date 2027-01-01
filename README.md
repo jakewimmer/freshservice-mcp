@@ -38,7 +38,7 @@ If you configure a custom portal hostname (like `support.example.com`), the serv
 
 ## Categories and tools
 
-`--categories` controls the exact tool surface exposed to the MCP client. Duplicate tokens are deduplicated, and tools outside your selection aren't listed and are rejected before doing anything if called.
+`--categories` controls the exact tool surface exposed to the MCP client. Duplicate tokens are deduplicated, and tools outside your selection aren't listed and are rejected before doing anything if called. Every tool's input schema is self-describing: action-style parameters are closed enums listed in the schema the MCP client gets from `tools/list`, and any argument that doesn't belong to the chosen action is rejected before dispatch (never silently ignored).
 
 | Token | Tools |
 |---|---|
@@ -117,7 +117,7 @@ FRESHSERVICE_API_KEY=your-api-key \
 ## Validation, filters, and batch behavior
 
 - **Native filter queries:** Ticket filters and requester/agent queries are double-quoted once by the server; pass the raw expression (for example, `status:2 AND priority:3`). The documented 512-character limit is enforced.
-- **Batch mutations (`ticket_write` `batch_update` and `ticket_note` batch):** Up to 25 items per call. Every item is validated before the first request goes out, so a single bad ticket ID results in zero writes. Items execute in order. `continue_on_error` (default `true`) only applies to item-level 4xx rejections; `401`/`403`, `429`, redirects, timeouts, disconnects, and `5xx` always stop the batch immediately. Each item gets an ordered receipt with `index`, `ticket_id`, and `outcome` (`success`, `rejected` with sanitized details, `unknown` when a transport error leaves the outcome uncertain, or `not_attempted` for items after a stop). There's no rollback and no automatic replay.
+- **Batch mutations (`ticket_write` `batch_update` and `ticket_note` batch):** Up to 25 items per call. Every item is validated before the first request goes out, so a single bad ticket ID results in zero writes. Items execute in order. `continue_on_error` (default `true`) only applies to item-level 4xx rejections; `401`/`403`, `429`, redirects, timeouts, disconnects, and `5xx` always stop the batch immediately. Each item gets an ordered receipt with `index`, `ticket_id`, and `outcome` (`success`, `rejected` with sanitized details, `unknown` when a transport error leaves the outcome uncertain, or `not_attempted` for items after a stop). An `unknown` outcome means the mutation may or may not have been applied upstream; read the resource back to reconcile its state before retrying, and never blind-retry. There's no rollback and no automatic replay.
 - **Safe note deletion:** `ticket_note_delete` verifies that the note exists on the specified ticket, is private, and has `source=2` before sending `DELETE`. Public replies (`source=0`) and unknown notes are refused without touching the tenant.
 
 ## Response budget, spill, and attachments
