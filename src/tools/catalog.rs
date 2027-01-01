@@ -93,7 +93,7 @@ pub async fn run(
 /// Place a new catalog request: distinct from the requested items already on
 /// a service request (those are managed through ticket_write).
 async fn catalog_order(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
-    let params: CatalogOrderParams = parse_args("catalog_order", args)?;
+    let params: CatalogOrderParams = parse_args("catalog_order", args, ctx.secrets)?;
     if params.display_id == 0 || params.display_id > crate::limits::MAX_ID {
         return Err(Error::InvalidParameter {
             name: "display_id",
@@ -129,7 +129,7 @@ fn check_id(name: &'static str, value: u64) -> Result<u64, Error> {
 }
 
 async fn catalog_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
-    let params: CatalogReadParams = parse_args("catalog_read", args)?;
+    let params: CatalogReadParams = parse_args("catalog_read", args, ctx.secrets)?;
     match params.action.as_str() {
         "list" => {
             let (page, per_page) = validate_page_params(params.page, params.per_page)?;

@@ -120,11 +120,12 @@ pub fn schema_of<T: schemars::JsonSchema>() -> JsonObject {
 pub fn parse_args<T: DeserializeOwned>(
     name: &'static str,
     args: Option<JsonObject>,
+    secrets: &crate::sanitize::Secrets,
 ) -> Result<T, Error> {
     let value = serde_json::Value::Object(args.unwrap_or_default());
     serde_json::from_value(value).map_err(|e| Error::InvalidParameter {
         name,
-        reason: crate::error::sanitize_text(&e.to_string(), crate::limits::MAX_SANITIZED_TEXT),
+        reason: crate::sanitize::text(&e.to_string(), secrets),
     })
 }
 

@@ -107,6 +107,11 @@ impl Secrets {
     }
 }
 
+/// Sanitize one externally rendered diagnostic, including URLs and configured secrets.
+pub fn text(raw: &str, secrets: &Secrets) -> String {
+    crate::error::sanitize_text(&redact(raw, secrets), crate::limits::MAX_SANITIZED_TEXT)
+}
+
 /// Sanitize one JSON value in place: remove signed-link fields, then redact
 /// marker-bearing URLs and secret material in every string value.
 pub fn value(target: &mut Value, secrets: &Secrets) {

@@ -220,7 +220,7 @@ fn list_query(
 }
 
 async fn requester_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
-    let params: RequesterReadParams = parse_args("requester_read", args)?;
+    let params: RequesterReadParams = parse_args("requester_read", args, ctx.secrets)?;
     match params.action.as_str() {
         "list" => {
             let mut pairs: Vec<(String, String)> = Vec::new();
@@ -282,7 +282,7 @@ async fn requester_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Resu
 }
 
 async fn agent_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
-    let params: AgentReadParams = parse_args("agent_read", args)?;
+    let params: AgentReadParams = parse_args("agent_read", args, ctx.secrets)?;
     match params.action.as_str() {
         "list" => {
             let mut pairs: Vec<(String, String)> = Vec::new();
@@ -345,7 +345,7 @@ async fn agent_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<V
 }
 
 async fn group_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
-    let params: GroupReadParams = parse_args("group_read", args)?;
+    let params: GroupReadParams = parse_args("group_read", args, ctx.secrets)?;
     let segments: Vec<String> = match params.group_type.as_str() {
         "agent" => vec!["groups".to_owned()],
         "requester" => vec!["requester_groups".to_owned()],

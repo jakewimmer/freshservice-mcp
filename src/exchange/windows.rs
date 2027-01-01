@@ -12,10 +12,11 @@
 //! following them and then reject them by handle, and require regular disk
 //! files (`GetFileType` and attribute checks, no directories).
 //!
-//! Publication renames the held staging handle to the final name with
-//! `FILE_RENAME_POSIX_SEMANTICS` and no `FILE_RENAME_REPLACE_IF_EXISTS`
+//! Publication renames the held staging handle to a final NT absolute path
+//! with `FILE_RENAME_POSIX_SEMANTICS` and no `FILE_RENAME_REPLACE_IF_EXISTS`
 //! bit: the rename is atomic, never replaces an existing final name, and
-//! the published file is exactly the staged inode. Before renaming, the
+//! the published file is exactly the staged inode. The source is handle-based;
+//! the destination is not handle-relative. Before renaming, the
 //! staged file must still own a name (link count at least one), so a
 //! POSIX-style unlink of the staging name by another root writer — which
 //! leaves the held handle referring to a deleted inode — makes
@@ -376,10 +377,9 @@ pub(super) fn link_stage(
     let wide = {
         // RootDirectory-relative rename through SetFileInformationByHandle is
         // rejected with ERROR_INVALID_PARAMETER on current Windows (both the
-        // POSIX and legacy classes), so the target is named by its full NT
-        // path instead. The staged SOURCE is still the held handle; naming
-        // the TARGET by path matches the Unix linkat publication shape, and
-        // with no-replace set an existing target of any kind fails closed.
+        // POSIX and legacy classes), so the destination is named by its full NT
+        // absolute path. The staged source remains the held handle; no-replace
+        // semantics make an existing target of any kind fail closed.
         // A canonicalized root may already carry the \\?\ (or \\?\UNC\)
         // verbatim prefix; strip it so the NT prefix lands exactly once.
         let raw = root_path
@@ -395,14 +395,16 @@ pub(super) fn link_stage(
         full.encode_utf16().collect::<Vec<u16>>()
     };
     // FILE_RENAME_INFO is variable-length: the repr(C) header plus the
-    // UTF-16 final path after the trailing [u16; 1] placeholder. The extra
-    // header slack keeps the buffer at least as large as the API requires.
-    let mut buffer = vec![0u8; size_of::<FILE_RENAME_INFO>() + wide.len() * 2];
-    // SAFETY: buffer is one allocation sized for the header plus the name;
-    // the pointer writes stay inside it, and the struct is repr(C) with a
-    // trailing [u16; 1] name array, so copying wide.len() units past
-    // FileName[0] is in bounds.
-    let fill = |buffer: &mut [u8], flags: u32, replace: u8| unsafe {
+    // UTF-16 final path after the trailing [u16; 1] placeholder. Allocate
+    // u64 storage so the allocation meets the struct's alignment requirement.
+    let byte_len = size_of::<FILE_RENAME_INFO>() + wide.len() * size_of::<u16>();
+    let word_count = byte_len.div_ceil(size_of::<u64>());
+    let mut buffer = vec![0u64; word_count];
+    // SAFETY: Vec<u64> guarantees alignment at least as strict as FILE_RENAME_INFO;
+    // zero-initialization covers the header, and byte_len plus the trailing
+    // [u16; 1] layout bounds all writes. The allocation remains live through
+    // both FFI calls, and all fields are written through this aligned pointer.
+    let fill = |buffer: &mut [u64], flags: u32, replace: u8| unsafe {
         let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
         // ReplaceIfExists shares the union's low byte with Flags: write it
         // first so the flag value lands last.
@@ -426,7 +428,7 @@ pub(super) fn link_stage(
             stage.as_raw_handle(),
             FileRenameInfoEx,
             buffer.as_ptr().cast::<c_void>(),
-            buffer.len() as u32,
+            byte_len as u32,
         )
     };
     let renamed = if renamed == 0 && unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
@@ -437,7 +439,7 @@ pub(super) fn link_stage(
                 stage.as_raw_handle(),
                 FileRenameInfo,
                 buffer.as_ptr().cast::<c_void>(),
-                buffer.len() as u32,
+                byte_len as u32,
             )
         }
     } else {
@@ -526,6 +528,14 @@ pub(super) fn open_regular(
 mod tests {
     use super::*;
     use windows_sys::Win32::Foundation::{STATUS_ACCESS_DENIED, STATUS_OBJECT_NAME_NOT_FOUND};
+
+    #[test]
+    fn rename_buffer_word_alignment_covers_the_ffi_struct() {
+        assert!(
+            std::mem::align_of::<u64>() >= std::mem::align_of::<FILE_RENAME_INFO>(),
+            "u64 backing storage must align FILE_RENAME_INFO"
+        );
+    }
 
     #[test]
     fn nt_success_accepts_only_nonnegative_statuses() {

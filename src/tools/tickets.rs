@@ -310,7 +310,7 @@ fn validate_order_by(raw: &str) -> Result<(), Error> {
 }
 
 async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
-    let params: TicketReadParams = parse_args("ticket_read", args)?;
+    let params: TicketReadParams = parse_args("ticket_read", args, ctx.secrets)?;
     match params.action.as_str() {
         "list" => {
             let (page, per_page) = validate_page_params(params.page, params.per_page)?;
@@ -541,7 +541,7 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
 }
 
 async fn ticket_task_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
-    let params: TicketTaskReadParams = parse_args("ticket_task_read", args)?;
+    let params: TicketTaskReadParams = parse_args("ticket_task_read", args, ctx.secrets)?;
     check_id("ticket_id", params.ticket_id)?;
     match params.action.as_str() {
         "list" => {
@@ -726,7 +726,8 @@ async fn attachment_download(
     ctx: &ToolContext<'_>,
     args: Option<JsonObject>,
 ) -> Result<Value, Error> {
-    let params: AttachmentDownloadParams = parse_args("ticket_attachment_download", args)?;
+    let params: AttachmentDownloadParams =
+        parse_args("ticket_attachment_download", args, ctx.secrets)?;
     check_id("ticket_id", params.ticket_id)?;
     check_id("attachment_id", params.attachment_id)?;
     let mode = params.mode.as_deref().unwrap_or("file");

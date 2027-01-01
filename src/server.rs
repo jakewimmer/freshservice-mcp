@@ -140,11 +140,18 @@ impl FreshserviceServer {
         };
         match finalized {
             Ok(call_result) => Ok(CallToolResponse::Complete(call_result)),
-            Err(error @ (Error::InvalidParameter { .. } | Error::MissingParameter { .. })) => Err(
-                McpError::new(ErrorCode::INVALID_PARAMS, error.to_string(), None),
-            ),
+            Err(error @ (Error::InvalidParameter { .. } | Error::MissingParameter { .. })) => {
+                Err(McpError::new(
+                    ErrorCode::INVALID_PARAMS,
+                    crate::sanitize::text(&error.to_string(), self.client.secrets()),
+                    None,
+                ))
+            }
             Err(other) => Ok(CallToolResponse::Complete(CallToolResult::error(vec![
-                rmcp::model::ContentBlock::text(other.to_string()),
+                rmcp::model::ContentBlock::text(crate::sanitize::text(
+                    &other.to_string(),
+                    self.client.secrets(),
+                )),
             ]))),
         }
     }

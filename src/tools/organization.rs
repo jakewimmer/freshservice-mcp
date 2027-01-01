@@ -79,7 +79,7 @@ async fn organization_read(
     ctx: &ToolContext<'_>,
     args: Option<JsonObject>,
 ) -> Result<Value, Error> {
-    let params: OrganizationReadParams = parse_args("organization_read", args)?;
+    let params: OrganizationReadParams = parse_args("organization_read", args, ctx.secrets)?;
     match params.action.as_str() {
         "workspaces" => {
             let (value, _rate_limit) = ctx

@@ -167,7 +167,7 @@ fn validate_relative_path(path: &str) -> Result<Vec<&str>, Error> {
 }
 
 async fn api_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
-    let params: ApiReadParams = parse_args("api_read", args)?;
+    let params: ApiReadParams = parse_args("api_read", args, ctx.secrets)?;
     let segments = validate_relative_path(&params.path)?;
     if params.query.len() > MAX_QUERY_PAIRS {
         return Err(Error::InvalidParameter {
@@ -196,7 +196,7 @@ fn write_segments(path: &str) -> Result<Vec<&str>, Error> {
 }
 
 async fn api_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
-    let params: ApiWriteParams = parse_args("api_write", args)?;
+    let params: ApiWriteParams = parse_args("api_write", args, ctx.secrets)?;
     let method = match params.method.to_ascii_uppercase().as_str() {
         "POST" => reqwest::Method::POST,
         "PUT" => reqwest::Method::PUT,
@@ -234,7 +234,7 @@ async fn api_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Va
 }
 
 async fn api_delete(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
-    let params: ApiDeleteParams = parse_args("api_delete", args)?;
+    let params: ApiDeleteParams = parse_args("api_delete", args, ctx.secrets)?;
     let segments = write_segments(&params.path)?;
     if params.query.len() > MAX_QUERY_PAIRS {
         return Err(Error::InvalidParameter {

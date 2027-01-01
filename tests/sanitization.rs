@@ -266,6 +266,62 @@ async fn write_receipts_carry_sanitized_response_data() {
     harness.shutdown().await;
 }
 
+#[tokio::test]
+async fn read_error_diagnostics_redact_secrets_and_signed_urls() {
+    let basic = freshservice_mcp::sanitize::Secrets::from_api_key(SYNTHETIC_KEY);
+    let basic = basic.basic_header();
+    let plain = "https://s3.example.test/file?X-Amz-Signature=synthetic";
+    let encoded = "https%3A%2F%2Fs3.example.test%2Ffile%3Fsig%3Dsynthetic";
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/tickets/11"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "description": format!("{SYNTHETIC_KEY} {basic} {plain} {encoded}"),
+            "errors": [{
+                "field": format!("{SYNTHETIC_KEY} {basic} {plain} {encoded}"),
+                "message": format!("{SYNTHETIC_KEY} {basic} {plain} {encoded}"),
+                "code": format!("{SYNTHETIC_KEY} {basic} {plain} {encoded}")
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let base: reqwest::Url = format!("{}/api/v2", server.uri()).parse().unwrap();
+    let harness = spawn(config_with_budget(None), base).await;
+    let error = harness
+        .call("api_read", json!({"path": "tickets/11"}))
+        .await
+        .expect_err("read 400 is surfaced as a tool error");
+    for secret in [SYNTHETIC_KEY, basic] {
+        assert!(!error.contains(secret), "secret leaked in {error}");
+    }
+    assert!(
+        !error.contains("X-Amz-Signature"),
+        "signed marker leaked: {error}"
+    );
+    assert!(
+        !error.contains("s3.example.test"),
+        "plain signed URL leaked: {error}"
+    );
+    assert!(!error.contains("%3A%2F%2F"), "encoded URL leaked: {error}");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_argument_diagnostic_redacts_configured_key() {
+    let base: reqwest::Url = "http://127.0.0.1:1/api/v2".parse().unwrap();
+    let harness = spawn(config_with_budget(None), base).await;
+    let outcome = harness
+        .call("ticket_read", json!({"ticket_id": SYNTHETIC_KEY}))
+        .await;
+    let error = outcome.expect_err("invalid ticket_id type is INVALID_PARAMS");
+    assert!(
+        !error.contains(SYNTHETIC_KEY),
+        "configured key leaked: {error}"
+    );
+    harness.shutdown().await;
+}
+
 #[test]
 fn error_fragments_redact_signed_links_in_every_encoding() {
     use freshservice_mcp::http::{sanitize_untrusted, validation_details};

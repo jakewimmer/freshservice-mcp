@@ -490,8 +490,8 @@ async fn batch_stops_on_403_with_unknown_and_not_attempted() {
         .await
         .expect("batch returns receipts");
     let items = output["items"].as_array().expect("receipts");
-    assert_eq!(items[0]["outcome"]["outcome"], json!("unknown"));
-    assert_eq!(items[1]["outcome"]["outcome"], json!("not_attempted"));
+    assert_eq!(items[0]["outcome"], json!("unknown"));
+    assert_eq!(items[1]["outcome"], json!("not_attempted"));
     assert_request_journal(&server, &[("PUT", "/api/v2/tickets/1")]).await;
     harness.shutdown().await;
 }
@@ -520,8 +520,8 @@ async fn batch_stops_on_429_with_unknown_and_not_attempted() {
         .await
         .expect("batch returns receipts");
     let items = output["items"].as_array().expect("receipts");
-    assert_eq!(items[0]["outcome"]["outcome"], json!("unknown"));
-    assert_eq!(items[1]["outcome"]["outcome"], json!("not_attempted"));
+    assert_eq!(items[0]["outcome"], json!("unknown"));
+    assert_eq!(items[1]["outcome"], json!("not_attempted"));
     assert_request_journal(&server, &[("PUT", "/api/v2/tickets/1")]).await;
     harness.shutdown().await;
 }
@@ -550,8 +550,8 @@ async fn batch_stops_on_408_with_unknown_and_not_attempted() {
         .await
         .expect("batch returns receipts");
     let items = output["items"].as_array().expect("receipts");
-    assert_eq!(items[0]["outcome"]["outcome"], json!("unknown"));
-    assert_eq!(items[1]["outcome"]["outcome"], json!("not_attempted"));
+    assert_eq!(items[0]["outcome"], json!("unknown"));
+    assert_eq!(items[1]["outcome"], json!("not_attempted"));
     assert_request_journal(&server, &[("PUT", "/api/v2/tickets/1")]).await;
     harness.shutdown().await;
 }
@@ -627,11 +627,7 @@ async fn note_batch_continue_on_error_false_field_is_accepted() {
         .expect("note batch with continue_on_error=false succeeds");
     let items = output["items"].as_array().expect("receipts");
     assert_eq!(items.len(), 2);
-    assert!(
-        items
-            .iter()
-            .all(|item| item["outcome"]["outcome"] == json!("success"))
-    );
+    assert!(items.iter().all(|item| item["outcome"] == json!("success")));
     assert_request_journal(
         &server,
         &[
@@ -1063,8 +1059,8 @@ async fn batch_first_write_processed_then_disconnected_yields_unknown_and_not_at
         .expect("batch returns receipts despite disconnect");
     let items = output["items"].as_array().expect("receipts");
     assert_eq!(items.len(), 2);
-    assert_eq!(items[0]["outcome"]["outcome"], json!("unknown"));
-    assert_eq!(items[1]["outcome"]["outcome"], json!("not_attempted"));
+    assert_eq!(items[0]["outcome"], json!("unknown"));
+    assert_eq!(items[1]["outcome"], json!("not_attempted"));
     // No replay: exactly one PUT on the wire, with full body received.
     let requests = journal.requests();
     assert_eq!(
@@ -1118,13 +1114,31 @@ async fn batch_worst_case_receipt_at_minimum_budget_preserves_all_items() {
     let tickets: Vec<Value> = (1..=25)
         .map(|id| json!({"ticket_id": id, "fields": {"status": 4}}))
         .collect();
-    let output = harness
-        .call_tool(
+    let result = harness
+        .call_tool_result(
             "ticket_write",
             json!({"action": "batch_update", "tickets": tickets}),
         )
         .await
-        .expect("batch returns receipts despite all rejections");
+        .expect("batch returns an MCP result despite all rejections");
+    assert_ne!(
+        result.is_error,
+        Some(true),
+        "the batch is a success receipt"
+    );
+    let serialized_result = serde_json::to_string(&result).expect("serialize MCP result");
+    assert!(
+        serialized_result.len() <= 16384,
+        "complete CallToolResult envelope must fit the minimum budget: {} bytes",
+        serialized_result.len()
+    );
+    let text = result
+        .content
+        .first()
+        .and_then(|block| block.as_text())
+        .map(|content| content.text.as_str())
+        .expect("text receipt");
+    let output: Value = serde_json::from_str(text).expect("receipt parses as JSON");
     let items = output["items"].as_array().expect("receipts");
     // Every item must have a receipt with its index, ticket_id and outcome.
     assert_eq!(items.len(), 25, "all 25 item statuses preserved");
@@ -1135,19 +1149,8 @@ async fn batch_worst_case_receipt_at_minimum_budget_preserves_all_items() {
             json!(index + 1),
             "item {index} ticket_id"
         );
-        assert_eq!(
-            item["outcome"]["outcome"],
-            json!("rejected"),
-            "item {index} outcome"
-        );
+        assert_eq!(item["outcome"], json!("rejected"), "item {index} outcome");
     }
-    // The result itself must fit the budget (compact receipt selected).
-    let serialized = serde_json::to_string(&output).expect("serialize");
-    assert!(
-        serialized.len() <= 16384,
-        "compact receipt must fit the minimum budget: {} bytes",
-        serialized.len()
-    );
     harness.shutdown().await;
 }
 
@@ -1325,9 +1328,9 @@ async fn note_batch_true_continues_after_mid_batch_rejection() {
         .expect("note batch returns receipts");
     let items = output["items"].as_array().expect("receipts");
     assert_eq!(items.len(), 3);
-    assert_eq!(items[0]["outcome"]["outcome"], json!("success"));
-    assert_eq!(items[1]["outcome"]["outcome"], json!("rejected"));
-    assert_eq!(items[2]["outcome"]["outcome"], json!("success"));
+    assert_eq!(items[0]["outcome"], json!("success"));
+    assert_eq!(items[1]["outcome"], json!("rejected"));
+    assert_eq!(items[2]["outcome"], json!("success"));
     assert_request_journal(
         &server,
         &[
@@ -1380,9 +1383,9 @@ async fn note_batch_false_stops_after_mid_batch_rejection() {
         .expect("note batch returns receipts");
     let items = output["items"].as_array().expect("receipts");
     assert_eq!(items.len(), 3);
-    assert_eq!(items[0]["outcome"]["outcome"], json!("success"));
-    assert_eq!(items[1]["outcome"]["outcome"], json!("rejected"));
-    assert_eq!(items[2]["outcome"]["outcome"], json!("not_attempted"));
+    assert_eq!(items[0]["outcome"], json!("success"));
+    assert_eq!(items[1]["outcome"], json!("rejected"));
+    assert_eq!(items[2]["outcome"], json!("not_attempted"));
     assert_request_journal(
         &server,
         &[
@@ -1596,14 +1599,14 @@ async fn batch_oversized_upstream_success_is_success_with_unavailable_data() {
         .await
         .expect("batch returns receipts despite oversized response");
     let items = output["items"].as_array().expect("receipts");
-    assert_eq!(items[0]["outcome"]["outcome"], json!("success"));
+    assert_eq!(items[0]["outcome"], json!("success"));
     assert!(
-        items[0]["outcome"]["data_unavailable"]
+        items[0]["data_unavailable"]
             .as_str()
             .is_some_and(|reason| !reason.is_empty()),
         "the oversized body must be reported as unavailable data: {items:?}"
     );
-    assert_eq!(items[1]["outcome"]["outcome"], json!("success"));
+    assert_eq!(items[1]["outcome"], json!("success"));
     // Explicit totals: both items attempted, both succeeded.
     assert_eq!(output["total"], json!(2));
     assert_eq!(output["attempted"], json!(2));

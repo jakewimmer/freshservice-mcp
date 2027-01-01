@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{ToolHarness, assert_request_journal};
+use common::{RawJournal, ResponseScript, ToolHarness, assert_request_journal};
 use freshservice_mcp::config::Config;
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
@@ -244,7 +244,7 @@ async fn batch_totals_continue_on_error_true_counts_every_outcome() {
     assert_eq!(output["not_attempted"], json!(0));
     let items = output["items"].as_array().expect("items");
     assert_eq!(items.len(), 3);
-    assert_eq!(items[1]["outcome"]["outcome"], json!("rejected"));
+    assert_eq!(items[1]["outcome"], json!("rejected"));
     harness.shutdown().await;
 }
 
@@ -265,7 +265,7 @@ async fn batch_totals_continue_on_error_false_stop_case() {
     assert_eq!(output["unknown"], json!(0));
     assert_eq!(output["not_attempted"], json!(1));
     let items = output["items"].as_array().expect("items");
-    assert_eq!(items[2]["outcome"]["outcome"], json!("not_attempted"));
+    assert_eq!(items[2]["outcome"], json!("not_attempted"));
     assert_eq!(items[2]["ticket_id"], json!(3));
     harness.shutdown().await;
 }
@@ -286,16 +286,127 @@ async fn batch_totals_unknown_stop_case() {
     assert_eq!(output["unknown"], json!(1));
     assert_eq!(output["not_attempted"], json!(2));
     let items = output["items"].as_array().expect("items");
-    assert_eq!(items[0]["outcome"]["outcome"], json!("unknown"));
+    assert_eq!(items[0]["outcome"], json!("unknown"));
     assert!(
-        items[0]["outcome"]["reason"]
+        items[0]["reason"]
             .as_str()
             .is_some_and(|r| r.contains("HTTP 500"))
     );
-    assert_eq!(items[1]["outcome"]["outcome"], json!("not_attempted"));
-    assert_eq!(items[2]["outcome"]["outcome"], json!("not_attempted"));
+    assert_eq!(items[1]["outcome"], json!("not_attempted"));
+    assert_eq!(items[2]["outcome"], json!("not_attempted"));
     // Unknown stops even with continue_on_error=true: exactly one dispatch.
     assert_request_journal(&server, &[("PUT", "/api/v2/tickets/1")]).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn batch_items_are_flat_and_keep_each_received_status() {
+    let server = MockServer::start().await;
+    mount(&server, 1, 200, json!({"ticket": {"id": 1}})).await;
+    mount(&server, 2, 400, json!({"description": "invalid"})).await;
+    mount(&server, 3, 500, json!({"message": "uncertain"})).await;
+    let harness = spawn(&server).await;
+    let output = harness
+        .call_tool("ticket_write", batch_args(&[1, 2, 3], true))
+        .await
+        .expect("batch returns receipts");
+    let items = output["items"].as_array().expect("items");
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["index"], json!(0));
+    assert_eq!(items[0]["ticket_id"], json!(1));
+    assert_eq!(items[0]["outcome"], json!("success"));
+    assert_eq!(items[0]["status"], json!(200));
+    assert_eq!(items[1]["outcome"], json!("rejected"));
+    assert_eq!(items[1]["status"], json!(400));
+    assert!(items[1]["details"].is_array());
+    assert_eq!(items[2]["outcome"], json!("unknown"));
+    assert_eq!(items[2]["status"], json!(500));
+    assert!(items[2]["reason"].is_string());
+    assert_eq!(items[2]["note"], json!(RECONCILE_NOTE));
+    for item in items {
+        assert!(item["outcome"].is_string(), "outcome is top-level: {item}");
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn single_truncated_200_mutation_is_success_with_unavailable_data() {
+    let mut journal = RawJournal::start(ResponseScript::Bytes(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"ticket\":{\"id\":42}}".to_vec(),
+    ));
+    let base: reqwest::Url = format!("http://{}/api/v2", journal.addr)
+        .parse()
+        .expect("journal URL parses");
+    let harness = common::spawn_tool_harness(&config(), base, None).await;
+    let output = harness
+        .call_tool(
+            "ticket_write",
+            json!({"action": "create", "fields": {"subject": "x"}}),
+        )
+        .await
+        .expect("received 2xx remains non-error success");
+    assert_eq!(output["outcome"], json!("success"));
+    assert!(output["data_unavailable"].is_string());
+    assert!(output.get("data").is_none());
+    assert_eq!(
+        journal.requests().len(),
+        1,
+        "one real loopback mutation dispatch"
+    );
+    harness.shutdown().await;
+    journal.abort();
+}
+
+#[tokio::test]
+async fn single_redirect_mutation_receipt_carries_status() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/tickets"))
+        .respond_with(ResponseTemplate::new(302))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let harness = spawn(&server).await;
+    let output = harness
+        .call_tool(
+            "ticket_write",
+            json!({"action": "create", "fields": {"subject": "x"}}),
+        )
+        .await
+        .expect("redirected mutation returns an unknown receipt");
+    assert_eq!(output["outcome"], json!("unknown"));
+    assert_eq!(output["status"], json!(302));
+    assert!(
+        output["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("redirect"))
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn batch_redirect_mutation_is_unknown_with_received_status() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v2/tickets/1"))
+        .respond_with(ResponseTemplate::new(302))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let harness = spawn(&server).await;
+    let output = harness
+        .call_tool("ticket_write", batch_args(&[1, 2], true))
+        .await
+        .expect("redirected batch mutation becomes unknown receipt");
+    let items = output["items"].as_array().expect("items");
+    assert_eq!(items[0]["outcome"], json!("unknown"));
+    assert_eq!(items[0]["status"], json!(302));
+    assert!(
+        items[0]["reason"]
+            .as_str()
+            .is_some_and(|text| text.contains("redirect"))
+    );
+    assert_eq!(items[1]["outcome"], json!("not_attempted"));
     harness.shutdown().await;
 }
 
@@ -318,9 +429,9 @@ async fn batch_429_stop_surfaces_retry_after_on_the_unknown_item() {
         .await
         .expect("batch returns receipts despite throttling");
     let items = output["items"].as_array().expect("items");
-    assert_eq!(items[0]["outcome"]["outcome"], json!("unknown"));
-    assert_eq!(items[0]["outcome"]["retry_after"], json!("30"));
-    assert_eq!(items[1]["outcome"]["outcome"], json!("not_attempted"));
+    assert_eq!(items[0]["outcome"], json!("unknown"));
+    assert_eq!(items[0]["retry_after"], json!("30"));
+    assert_eq!(items[1]["outcome"], json!("not_attempted"));
     assert_eq!(output["unknown"], json!(1));
     assert_eq!(output["not_attempted"], json!(1));
     harness.shutdown().await;

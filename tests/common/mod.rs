@@ -210,6 +210,7 @@ pub struct RawJournal {
     pub addr: std::net::SocketAddr,
     handle: Option<tokio::task::JoinHandle<()>>,
     recorded: Arc<Mutex<Vec<RecordedRequest>>>,
+    connection_count: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Clone)]
@@ -249,53 +250,62 @@ impl RawJournal {
         let listener = tokio::net::TcpListener::from_std(listener).expect("async listener");
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let shared = Arc::clone(&recorded);
+        let connection_count = Arc::new(AtomicUsize::new(0));
+        let shared_connections = Arc::clone(&connection_count);
         let handle = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
             for _ in 0..64 {
                 let (stream, _) = match listener.accept().await {
                     Ok(accepted) => accepted,
-                    Err(_) => return,
+                    Err(_) => break,
                 };
-                let mut reader = BufReader::new(stream);
-                let request = read_full_request(&mut reader).await;
-                shared.lock().expect("record lock").push(request.clone());
-                match &script {
-                    ResponseScript::Bytes(bytes) => {
-                        let mut writer = reader.into_inner();
-                        writer.write_all(bytes).await.expect("write scripted bytes");
-                        writer.flush().await.expect("flush");
+                shared_connections.fetch_add(1, Ordering::SeqCst);
+                let recorded = Arc::clone(&shared);
+                let script = match &script {
+                    ResponseScript::Bytes(bytes) => Some((bytes.clone(), false, false)),
+                    ResponseScript::KeepAlive(bytes) => Some((bytes.clone(), true, false)),
+                    ResponseScript::Stall(bytes) => Some((bytes.clone(), false, true)),
+                    ResponseScript::Abort => None,
+                };
+                connections.spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    if script.is_none() {
+                        let request = read_full_request(&mut reader).await;
+                        if !request.method.is_empty() {
+                            recorded.lock().expect("record lock").push(request);
+                        }
+                        return;
                     }
-                    ResponseScript::KeepAlive(bytes) => {
-                        let mut writer = reader.into_inner();
-                        writer.write_all(bytes).await.expect("write scripted bytes");
-                        writer.flush().await.expect("flush");
-                        // Server-side keep-alive: park the connection open in a
-                        // detached task (until this journal is torn down) so a
-                        // pooling client would reuse it for its next request —
-                        // which this loop, parked on accept, would never read.
-                        let _hold_open = tokio::spawn(async move {
-                            let _connection = writer;
+                    let Some((bytes, keep_alive, stall)) = script else {
+                        return;
+                    };
+                    loop {
+                        let request = read_full_request(&mut reader).await;
+                        if request.method.is_empty() {
+                            break;
+                        }
+                        recorded.lock().expect("record lock").push(request);
+                        if reader.get_mut().write_all(&bytes).await.is_err()
+                            || reader.get_mut().flush().await.is_err()
+                        {
+                            break;
+                        }
+                        if stall {
                             std::future::pending::<()>().await;
-                        });
+                        }
+                        if !keep_alive {
+                            break;
+                        }
                     }
-                    ResponseScript::Abort => {
-                        drop(reader);
-                        // Keep accepting connections so a replayed request
-                        // would be recorded and detectable by tests.
-                        continue;
-                    }
-                    ResponseScript::Stall(bytes) => {
-                        let mut writer = reader.into_inner();
-                        writer.write_all(bytes).await.expect("write scripted bytes");
-                        writer.flush().await.expect("flush");
-                        std::future::pending::<()>().await;
-                    }
-                }
+                });
             }
+            while connections.join_next().await.is_some() {}
         });
         Self {
             addr,
             handle: Some(handle),
             recorded,
+            connection_count,
         }
     }
 
@@ -304,6 +314,11 @@ impl RawJournal {
         if let Some(handle) = self.handle.take() {
             handle.abort();
         }
+    }
+
+    /// Number of accepted TCP connections so far.
+    pub fn connections(&self) -> usize {
+        self.connection_count.load(Ordering::SeqCst)
     }
 
     /// All recorded requests so far.
@@ -351,6 +366,14 @@ async fn read_full_request(reader: &mut BufReader<tokio::net::TcpStream>) -> Rec
                 content_length = value.parse().unwrap_or(0);
             }
         }
+    }
+    if head.is_empty() {
+        return RecordedRequest {
+            method: String::new(),
+            path: String::new(),
+            authorization: None,
+            body: Vec::new(),
+        };
     }
     // Read the body if Content-Length indicates one.
     let header_len = head
@@ -467,8 +490,12 @@ impl ToolHarness {
             .collect()
     }
 
-    /// Call one tool. Sanitized tool failures (isError) return Err(message).
-    pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
+    /// Call one tool and retain the complete MCP result envelope.
+    pub async fn call_tool_result(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<rmcp::model::CallToolResult, String> {
         let params = rmcp::model::CallToolRequestParams::new(name.to_owned()).with_arguments(
             arguments
                 .as_object()
@@ -476,15 +503,19 @@ impl ToolHarness {
                 .map(JsonObject::from_iter)
                 .unwrap_or_default(),
         );
-        let result = self
-            .client
+        self.client
             .call_tool(params)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| error.to_string())
+    }
+
+    /// Call one tool. Sanitized tool failures (isError) return Err(message).
+    pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        let result = self.call_tool_result(name, arguments).await?;
         let text = result
             .content
             .first()
-            .map(|block| block.as_text().map(|t| t.text.clone()))
+            .map(|block| block.as_text().map(|content| content.text.clone()))
             .unwrap_or(None);
         if result.is_error == Some(true) {
             return Err(text.expect("error text"));

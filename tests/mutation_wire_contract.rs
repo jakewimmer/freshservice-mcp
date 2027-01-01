@@ -120,7 +120,7 @@ async fn batch_update_executes_in_order_with_ordered_receipts() {
     for (index, item) in items.iter().enumerate() {
         assert_eq!(item["index"], json!(index));
         assert_eq!(item["ticket_id"], json!(index + 1));
-        assert_eq!(item["outcome"]["outcome"], json!("success"));
+        assert_eq!(item["outcome"], json!("success"));
     }
     assert_eq!(output["total"], json!(16));
     harness.shutdown().await;
@@ -185,16 +185,16 @@ async fn batch_stops_on_continue_on_error_false_and_marks_rest_not_attempted() {
         .expect("batch returns receipts");
     let items = output["items"].as_array().expect("receipts");
     assert_eq!(items.len(), 3, "every item gets a receipt");
-    assert_eq!(items[0]["outcome"]["outcome"], json!("success"));
-    assert_eq!(items[1]["outcome"]["outcome"], json!("rejected"));
-    assert_eq!(items[1]["outcome"]["status"], json!(400));
+    assert_eq!(items[0]["outcome"], json!("success"));
+    assert_eq!(items[1]["outcome"], json!("rejected"));
+    assert_eq!(items[1]["status"], json!(400));
     // The details carry the sanitized validation fields.
-    let details = items[1]["outcome"]["details"].as_array().expect("details");
+    let details = items[1]["details"].as_array().expect("details");
     assert!(
         details.iter().any(|d| d["field"] == json!("status")),
         "field-level detail present: {details:?}"
     );
-    assert_eq!(items[2]["outcome"]["outcome"], json!("not_attempted"));
+    assert_eq!(items[2]["outcome"], json!("not_attempted"));
     assert_request_journal(
         &server,
         &[("PUT", "/api/v2/tickets/1"), ("PUT", "/api/v2/tickets/2")],
@@ -235,8 +235,8 @@ async fn batch_continues_past_rejections_by_default() {
         .await
         .expect("batch returns receipts");
     let items = output["items"].as_array().expect("receipts");
-    assert_eq!(items[0]["outcome"]["outcome"], json!("rejected"));
-    assert_eq!(items[1]["outcome"]["outcome"], json!("success"));
+    assert_eq!(items[0]["outcome"], json!("rejected"));
+    assert_eq!(items[1]["outcome"], json!("success"));
     assert_request_journal(
         &server,
         &[("PUT", "/api/v2/tickets/1"), ("PUT", "/api/v2/tickets/2")],
@@ -269,8 +269,8 @@ async fn batch_stops_on_auth_failure_with_unknown_current_item() {
         .await
         .expect("batch returns receipts despite auth failure");
     let items = output["items"].as_array().expect("receipts");
-    assert_eq!(items[0]["outcome"]["outcome"], json!("unknown"));
-    assert_eq!(items[1]["outcome"]["outcome"], json!("not_attempted"));
+    assert_eq!(items[0]["outcome"], json!("unknown"));
+    assert_eq!(items[1]["outcome"], json!("not_attempted"));
     assert_request_journal(&server, &[("PUT", "/api/v2/tickets/1")]).await;
     harness.shutdown().await;
 }
@@ -362,11 +362,7 @@ async fn note_batch_maps_to_multipart_posts_in_order() {
         .expect("note batch succeeds");
     let items = output["items"].as_array().expect("receipts");
     assert_eq!(items.len(), 3);
-    assert!(
-        items
-            .iter()
-            .all(|item| item["outcome"]["outcome"] == json!("success"))
-    );
+    assert!(items.iter().all(|item| item["outcome"] == json!("success")));
     assert_request_journal(
         &server,
         &[

@@ -105,11 +105,15 @@ pub fn error_outcome(error: &Error) -> Option<Outcome> {
         | Error::Body
         | Error::BodyTooLarge { .. }
         | Error::MalformedJson
-        | Error::UnexpectedRedirect { .. }
         | Error::Upstream { .. } => Some(Outcome::Unknown {
             reason: sanitize_text(&error.to_string(), MAX_SANITIZED_TEXT),
             retry_after: error.rate_limit().and_then(|info| info.retry_after.clone()),
             status: None,
+        }),
+        Error::UnexpectedRedirect { status } => Some(Outcome::Unknown {
+            reason: sanitize_text(&error.to_string(), MAX_SANITIZED_TEXT),
+            retry_after: error.rate_limit().and_then(|info| info.retry_after.clone()),
+            status: Some(*status),
         }),
         _ => None,
     }
@@ -211,15 +215,47 @@ fn build_batch(receipts: &[BatchReceipt], total: usize, include_details: bool) -
     let items: Vec<Value> = receipts
         .iter()
         .map(|receipt| {
-            let mut outcome = item_outcome_value(&receipt.outcome);
-            if !include_details && let Some(details) = outcome.get_mut("details") {
-                *details = Value::Null;
+            let mut item = Map::new();
+            item.insert("index".to_owned(), Value::from(receipt.index));
+            item.insert("ticket_id".to_owned(), Value::from(receipt.ticket_id));
+            item.insert(
+                "outcome".to_owned(),
+                Value::from(outcome_label(&receipt.outcome)),
+            );
+            match &receipt.outcome {
+                Outcome::Success {
+                    status,
+                    data_unavailable,
+                    ..
+                } => {
+                    item.insert("status".to_owned(), Value::from(*status));
+                    if let Some(reason) = data_unavailable {
+                        item.insert("data_unavailable".to_owned(), Value::from(*reason));
+                    }
+                }
+                Outcome::Rejected { status, details } => {
+                    item.insert("status".to_owned(), Value::from(*status));
+                    if include_details && !details.is_empty() {
+                        item.insert("details".to_owned(), details_value(details));
+                    }
+                }
+                Outcome::Unknown {
+                    reason,
+                    retry_after,
+                    status,
+                } => {
+                    if let Some(status) = status {
+                        item.insert("status".to_owned(), Value::from(*status));
+                    }
+                    item.insert("reason".to_owned(), Value::from(reason.clone()));
+                    if let Some(retry_after) = retry_after {
+                        item.insert("retry_after".to_owned(), Value::from(retry_after.clone()));
+                    }
+                    item.insert("note".to_owned(), Value::from(RECONCILE_NOTE));
+                }
+                Outcome::NotAttempted => {}
             }
-            serde_json::json!({
-                "index": receipt.index,
-                "ticket_id": receipt.ticket_id,
-                "outcome": outcome,
-            })
+            Value::Object(item)
         })
         .collect();
     let counts = count_outcomes(receipts);
@@ -263,42 +299,13 @@ fn count_outcomes(receipts: &[BatchReceipt]) -> BatchCounts {
     counts
 }
 
-/// Flat outcome object for one batch item (the existing batch shape: outcome
-/// label plus rejection details or an unknown reason; no response data).
-fn item_outcome_value(outcome: &Outcome) -> Value {
-    let mut object = Map::new();
+fn outcome_label(outcome: &Outcome) -> &'static str {
     match outcome {
-        Outcome::Success {
-            data_unavailable, ..
-        } => {
-            object.insert("outcome".to_owned(), Value::from("success"));
-            if let Some(reason) = data_unavailable {
-                object.insert("data_unavailable".to_owned(), Value::from(*reason));
-            }
-        }
-        Outcome::Rejected { status, details } => {
-            object.insert("outcome".to_owned(), Value::from("rejected"));
-            object.insert("status".to_owned(), Value::from(*status));
-            if !details.is_empty() {
-                object.insert("details".to_owned(), details_value(details));
-            }
-        }
-        Outcome::Unknown {
-            reason,
-            retry_after,
-            ..
-        } => {
-            object.insert("outcome".to_owned(), Value::from("unknown"));
-            object.insert("reason".to_owned(), Value::from(reason.clone()));
-            if let Some(retry_after) = retry_after {
-                object.insert("retry_after".to_owned(), Value::from(retry_after.clone()));
-            }
-        }
-        Outcome::NotAttempted => {
-            object.insert("outcome".to_owned(), Value::from("not_attempted"));
-        }
+        Outcome::Success { .. } => "success",
+        Outcome::Rejected { .. } => "rejected",
+        Outcome::Unknown { .. } => "unknown",
+        Outcome::NotAttempted => "not_attempted",
     }
-    Value::Object(object)
 }
 
 /// Sanitized field-level rejection details as a JSON array.
@@ -340,10 +347,14 @@ fn stops_batch(outcome: &Outcome, continue_on_error: bool) -> bool {
 /// batch (including auth, permission, and throttling errors): a sanitized,
 /// bounded reason plus rate-limit retry metadata when the error carried it.
 fn unknown_from_error(error: &Error) -> Outcome {
+    let status = match error {
+        Error::UnexpectedRedirect { status } => Some(*status),
+        _ => None,
+    };
     Outcome::Unknown {
         reason: sanitize_text(&error.to_string(), MAX_SANITIZED_TEXT),
         retry_after: error.rate_limit().and_then(|info| info.retry_after.clone()),
-        status: None,
+        status,
     }
 }
 
@@ -396,22 +407,25 @@ where
     Ok(receipts)
 }
 
-/// Preflight: measure a worst-case receipt (every item with a bounded
-/// unknown reason, a maximum-length ID and retry-after, and details) to
-/// verify it fits the budget before any dispatch.
+/// Preflight the largest reachable compact receipt: one uncertain item stops
+/// dispatch and leaves the remaining items not attempted. Detailed rejection
+/// fields may be dropped by `batch_receipts` before final rendering.
 fn verify_batch_budget(count: usize, budget: usize) -> Result<(), Error> {
-    let worst_case: Vec<BatchReceipt> = (0..count)
+    let mut worst_case: Vec<BatchReceipt> = (0..count)
         .map(|index| BatchReceipt {
             index,
             ticket_id: crate::limits::MAX_ID,
-            outcome: Outcome::Unknown {
-                reason: "w".repeat(crate::limits::MAX_SANITIZED_TEXT),
-                retry_after: Some("9".repeat(crate::limits::MAX_RETRY_AFTER_DIGITS)),
-                status: Some(599),
-            },
+            outcome: Outcome::NotAttempted,
         })
         .collect();
-    let worst_receipt = build_batch(&worst_case, count, true);
+    if let Some(first) = worst_case.first_mut() {
+        first.outcome = Outcome::Unknown {
+            reason: "w".repeat(crate::limits::MAX_SANITIZED_TEXT),
+            retry_after: Some("9".repeat(crate::limits::MAX_RETRY_AFTER_DIGITS)),
+            status: Some(599),
+        };
+    }
+    let worst_receipt = build_batch(&worst_case, count, false);
     let (_, measured) = crate::result_budget::measured_result(&worst_receipt)?;
     if measured > budget {
         return Err(Error::InvalidParameter {
@@ -755,9 +769,9 @@ mod tests {
         let items = receipt["items"].as_array().expect("items");
         assert_eq!(items.len(), 25, "every item is preserved");
         for item in items {
-            assert_eq!(item["outcome"]["outcome"], Value::from("rejected"));
+            assert_eq!(item["outcome"], Value::from("rejected"));
             assert!(
-                item["outcome"]["details"].is_null(),
+                item.get("details").is_none(),
                 "details must drop under budget pressure"
             );
         }

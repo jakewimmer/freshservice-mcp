@@ -92,6 +92,25 @@ impl TenantClient {
         Self::build(api_base, api_key, deadline, json_limit)
     }
 
+    /// Build a test-only client with reqwest's default pooling behavior.
+    #[doc(hidden)]
+    pub fn new_for_testing_with_pool(
+        api_base: Url,
+        api_key: &str,
+        deadline: Duration,
+        json_limit: usize,
+    ) -> Result<Self, Error> {
+        Self::build_with_http(
+            api_base,
+            api_key,
+            deadline,
+            json_limit,
+            client_builder_with_pool()
+                .build()
+                .map_err(|_| Error::ClientInit)?,
+        )
+    }
+
     /// Expose the fixed API base for verification; it contains no credentials.
     #[doc(hidden)]
     pub fn api_base(&self) -> &Url {
@@ -112,6 +131,16 @@ impl TenantClient {
         json_limit: usize,
     ) -> Result<Self, Error> {
         let http = client_builder().build().map_err(|_| Error::ClientInit)?;
+        Self::build_with_http(api_base, api_key, deadline, json_limit, http)
+    }
+
+    fn build_with_http(
+        api_base: Url,
+        api_key: &str,
+        deadline: Duration,
+        json_limit: usize,
+        http: Client,
+    ) -> Result<Self, Error> {
         // Basic auth with the API key as username and a fixed "X" password,
         // per the Freshservice v2 scheme, precomputed once by the
         // sanitization module (the single construction site) and attached
@@ -530,6 +559,14 @@ pub fn client_builder() -> reqwest::ClientBuilder {
         .pool_max_idle_per_host(0)
 }
 
+fn client_builder_with_pool() -> reqwest::ClientBuilder {
+    Client::builder()
+        .redirect(Policy::none())
+        .no_proxy()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .retry(reqwest::retry::never())
+}
+
 /// Derive the fixed API base URL from a validated tenant origin.
 pub fn api_base_url(origin: &Url) -> Url {
     let mut base = origin.clone();
@@ -637,7 +674,10 @@ pub fn validation_details(body: Option<&Value>) -> Vec<FieldError> {
             let code = error
                 .get("code")
                 .and_then(Value::as_str)
-                .map(|c| sanitize_text(c, 80))
+                .map(|code| {
+                    let redacted = crate::sanitize::redact_signed_urls(code);
+                    sanitize_text(&redacted, 80)
+                })
                 .filter(|c| !c.is_empty());
             if !message.is_empty() {
                 details.push(FieldError {
@@ -837,6 +877,14 @@ mod tests {
             assert!(
                 !detail.field.contains("://") && !detail.message.contains("://"),
                 "signed URL leaked in {:?}",
+                detail
+            );
+            assert!(
+                detail
+                    .code
+                    .as_deref()
+                    .is_none_or(|code| !code.contains("://") && !code.contains("X-Amz-Signature")),
+                "signed URL leaked in error code: {:?}",
                 detail
             );
             assert!(

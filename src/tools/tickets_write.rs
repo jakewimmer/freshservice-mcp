@@ -347,7 +347,7 @@ pub(crate) fn require_object(
 }
 
 async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
-    let params: TicketWriteParams = parse_args("ticket_write", args)?;
+    let params: TicketWriteParams = parse_args("ticket_write", args, ctx.secrets)?;
     match params.action.as_str() {
         "create" => {
             let fields = require_object(
@@ -519,7 +519,7 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
 }
 
 async fn ticket_delete(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
-    let params: TicketDeleteParams = parse_args("ticket_delete", args)?;
+    let params: TicketDeleteParams = parse_args("ticket_delete", args, ctx.secrets)?;
     check_id("ticket_id", params.ticket_id)?;
     let response = ctx
         .client
@@ -550,7 +550,7 @@ fn note_form(
 }
 
 async fn ticket_note(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
-    let params: TicketNoteParams = parse_args("ticket_note", args)?;
+    let params: TicketNoteParams = parse_args("ticket_note", args, ctx.secrets)?;
     check_id("ticket_id", params.ticket_id)?;
     // Notes are private only.
     let bodies: Vec<String> = match (&params.body, &params.bodies) {
@@ -628,7 +628,7 @@ async fn ticket_note_delete(
     ctx: &ToolContext<'_>,
     args: Option<JsonObject>,
 ) -> Result<Value, Error> {
-    let params: TicketNoteDeleteParams = parse_args("ticket_note_delete", args)?;
+    let params: TicketNoteDeleteParams = parse_args("ticket_note_delete", args, ctx.secrets)?;
     check_id("ticket_id", params.ticket_id)?;
     check_id("note_id", params.note_id)?;
     // Verification happens BEFORE any DELETE: paginated traversal to find
@@ -731,7 +731,7 @@ async fn ticket_note_delete(
 }
 
 async fn ticket_reply(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
-    let params: TicketReplyParams = parse_args("ticket_reply", args)?;
+    let params: TicketReplyParams = parse_args("ticket_reply", args, ctx.secrets)?;
     check_id("ticket_id", params.ticket_id)?;
     if params.body.trim().is_empty() {
         return Err(Error::InvalidParameter {
@@ -755,7 +755,7 @@ async fn ticket_task_write(
     ctx: &ToolContext<'_>,
     args: Option<JsonObject>,
 ) -> Result<Value, Error> {
-    let params: TicketTaskWriteParams = parse_args("ticket_task_write", args)?;
+    let params: TicketTaskWriteParams = parse_args("ticket_task_write", args, ctx.secrets)?;
     check_id("ticket_id", params.ticket_id)?;
     let fields = require_object(&params.fields, "ticket_task_write")?;
     match params.action.as_str() {
@@ -803,7 +803,7 @@ async fn ticket_task_delete(
     ctx: &ToolContext<'_>,
     args: Option<JsonObject>,
 ) -> Result<Value, Error> {
-    let params: TicketTaskDeleteParams = parse_args("ticket_task_delete", args)?;
+    let params: TicketTaskDeleteParams = parse_args("ticket_task_delete", args, ctx.secrets)?;
     check_id("ticket_id", params.ticket_id)?;
     check_id("task_id", params.task_id)?;
     let response = ctx

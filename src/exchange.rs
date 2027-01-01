@@ -147,13 +147,13 @@ impl Exchange {
                 ),
             });
         }
+        #[cfg(windows)]
+        let root_handle = windows::open_root(dir)?;
         let canonical = std::fs::canonicalize(dir).map_err(|e| Error::ExchangeInit {
             reason: format!("failed to resolve the attachment directory: {e}"),
         })?;
         #[cfg(unix)]
         let dir_fd = open_root_dir(&canonical)?;
-        #[cfg(windows)]
-        let root_handle = windows::open_root(&canonical)?;
         Ok(Self {
             root: canonical,
             #[cfg(unix)]
@@ -1113,6 +1113,65 @@ mod tests {
     unsafe extern "C" {
         #[link_name = "mkfifo"]
         fn libc_mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rejects_junction_as_exchange_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let outside = temp.path().join("outside");
+        let junction = temp.path().join("exchange-junction");
+        std::fs::create_dir(&outside).expect("create outside directory");
+        let target = outside.display().to_string();
+        let link = junction.display().to_string();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &link, &target])
+            .status()
+            .expect("run mklink junction command");
+        assert!(status.success(), "mklink /J must create the root junction");
+
+        let result = Exchange::open(Some(&junction));
+        assert!(
+            matches!(result, Err(Error::ExchangeInit { ref reason }) if reason.contains("reparse point")),
+            "junction root must be rejected: {result:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rejects_child_junction_read_and_publication() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).expect("create outside directory");
+        std::fs::write(outside.join("secret.txt"), b"outside data").expect("seed outside file");
+        let exchange_root = temp.path().join("exchange");
+        std::fs::create_dir(&exchange_root).expect("create exchange root");
+        let exchange = Exchange::open(Some(&exchange_root)).expect("open exchange root");
+        let child_junction = exchange.root().join("child-junction.txt");
+        let target = outside.display().to_string();
+        let link = child_junction.display().to_string();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &link, &target])
+            .status()
+            .expect("run mklink junction command");
+        assert!(status.success(), "mklink /J must create the child junction");
+
+        let read = exchange.read_input("child-junction", 1024);
+        assert!(
+            matches!(read, Err(Error::ExchangeNotRegular { .. })),
+            "reading a child junction must fail closed: {read:?}"
+        );
+        let publish =
+            exchange
+                .publish_with_namer("child-junction", ".txt", b"replacement", &|| String::new());
+        assert!(
+            publish.is_err(),
+            "publishing over a junction must fail closed"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("secret.txt")).expect("outside file remains intact"),
+            b"outside data"
+        );
     }
 
     #[test]

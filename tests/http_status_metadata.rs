@@ -180,6 +180,45 @@ async fn lost_response_without_status_is_a_transport_error() {
 }
 
 #[tokio::test]
+async fn pooling_enabled_negative_control_reuses_one_connection() {
+    let body = b"{\"ok\":true}";
+    let scripted = response(
+        "HTTP/1.1 200 OK",
+        &[
+            ("Content-Type", "application/json"),
+            ("Content-Length", "11"),
+            ("Connection", "keep-alive"),
+        ],
+        body,
+    );
+    let mut journal = RawJournal::start(ResponseScript::KeepAlive(scripted));
+    let base: reqwest::Url = format!("http://{}/api/v2", journal.addr)
+        .parse()
+        .expect("journal base parses");
+    let client = TenantClient::new_for_testing_with_pool(
+        base,
+        "synthetic-key",
+        LONG_DEADLINE,
+        JSON_BODY_LIMIT,
+    )
+    .expect("pooling test client builds");
+    for request in 1..=2 {
+        let response = client
+            .send_json(reqwest::Method::GET, &["tickets"], &[], None)
+            .await
+            .unwrap_or_else(|error| panic!("GET {request} completes: {error}"));
+        assert_eq!(response.status, 200);
+    }
+    assert_eq!(
+        journal.connections(),
+        1,
+        "pooling-enabled client reuses one socket"
+    );
+    assert_eq!(journal.requests().len(), 2, "fixture parses both requests");
+    journal.abort();
+}
+
+#[tokio::test]
 async fn requests_never_reuse_pooled_connections() {
     // Write-replay safety: reqwest retries protocol NACKs by default, and
     // hyper-util's legacy client replays a request that was canceled before
