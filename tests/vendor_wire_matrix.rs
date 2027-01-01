@@ -423,12 +423,29 @@ async fn filter_expression_boundary_and_total() {
     assert_eq!(output["pagination"]["page"], json!(1));
 
     // The journal holds the accepted dispatches only: rejected expressions
-    // never left the process.
+    // never left the process. The boundary dispatches must carry the
+    // complete original expressions, double-quoted exactly once, not a
+    // reshaped or truncated version of them.
     let received: Vec<Request> = server.received_requests().await.expect("journal");
     assert_eq!(
         received.len(),
         3,
         "named + ASCII boundary + multibyte dispatch"
+    );
+    let boundary_query = |index: usize, expected: String, label: &str| {
+        let query = received[index]
+            .url
+            .query_pairs()
+            .find(|(name, _)| name == "query")
+            .map(|(_, value)| value.to_string())
+            .unwrap_or_else(|| panic!("{label} dispatch carries a query"));
+        assert_eq!(query, expected, "{label} travels complete and quoted once");
+    };
+    boundary_query(1, format!("\"{}\"", "a".repeat(512)), "the ASCII boundary");
+    boundary_query(
+        2,
+        format!("\"{}\"", "é".repeat(512)),
+        "the multibyte boundary",
     );
     harness.shutdown().await;
 }

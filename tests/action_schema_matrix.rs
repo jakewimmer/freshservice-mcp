@@ -96,8 +96,10 @@ fn action_parameters_are_documented_enums() {
 #[tokio::test]
 async fn irrelevant_arguments_are_rejected_without_dispatch() {
     let server = MockServer::start().await;
-    // A catch-all mock: if any request were dispatched the journal would
-    // notice, so a passing zero-dispatch assertion can never be vacuous.
+    // A narrow mock: if any request were dispatched, the complete-journal
+    // assertion at the end would notice (received_requests records every
+    // request, matched or not), so a passing zero-dispatch assertion can
+    // never be vacuous.
     Mock::given(method("GET"))
         .and(path("/api/v2/tickets"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"tickets": []})))

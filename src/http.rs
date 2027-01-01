@@ -974,6 +974,17 @@ mod tests {
         );
         let info = rate_limit_from(&headers);
         assert!(info.unwrap().retry_after.is_none());
+        // Values longer than the documented numeric bound are dropped whole
+        // rather than truncated.
+        headers.insert(
+            "x-ratelimit-total",
+            HeaderValue::from_static("1".repeat(20)),
+        );
+        let info = rate_limit_from(&headers);
+        assert!(
+            info.unwrap().total.is_none(),
+            "an oversized numeric header must be dropped, not truncated"
+        );
     }
 
     #[test]
