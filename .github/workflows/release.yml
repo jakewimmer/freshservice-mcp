@@ -139,18 +139,18 @@ jobs:
         freshservice-mcp-x86_64-unknown-linux-gnu.tar.gz
         freshservice-mcp-x86_64-pc-windows-msvc.zip
     steps:
+      - name: Check out the tagged commit (version validation)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Download staged archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-archive-*
           path: staging
           merge-multiple: true
-      - name: Check out the tagged commit (version validation)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Validate artifacts and assemble SHA256SUMS
         run: |
           python3 - "$GITHUB_REF_NAME" <<'PY'
-          import hashlib, pathlib, re, sys, tarfile, zipfile
+          import hashlib, io, pathlib, re, sys, tarfile, zipfile
 
           tag = sys.argv[1]
           staging = pathlib.Path("staging")
@@ -172,22 +172,34 @@ jobs:
           if present != expected:
               sys.exit(f"asset inventory mismatch: expected {sorted(expected)}, found {sorted(present)}")
 
-          # Every archive carries exactly one root member: the product binary.
-          for name in expected:
+          # Mirrors the tap's archive contract (scripts/tap_core.py): the
+          # gzip/tar container is real, every member counts, and exactly one
+          # root regular executable with the product name is present with a
+          # nonempty payload; the ZIP verifies its CRCs end to end.
+          for name in sorted(expected):
               data = (staging / name).read_bytes()
               if name.endswith(".tar.gz"):
-                  with tarfile.open(fileobj=__import__("io").BytesIO(data)) as archive:
-                      members = [m for m in archive.getmembers() if m.name != "."]
+                  if not data.startswith(b"\x1f\x8b"):
+                      sys.exit(f"{name} is not gzip-compressed")
+                  with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+                      members = archive.getmembers()
                   ok = (len(members) == 1 and members[0].isreg()
                         and members[0].name == "freshservice-mcp"
-                        and members[0].mode & 0o111)
+                        and members[0].mode & 0o111
+                        and members[0].size > 0)
               else:
-                  with zipfile.ZipFile(__import__("io").BytesIO(data)) as archive:
-                      members = [i for i in archive.infolist() if not i.is_dir()]
+                  with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                      if archive.testzip() is not None:
+                          sys.exit(f"{name} fails its ZIP CRC check")
+                      members = [i for i in archive.infolist()]
                   ok = (len(members) == 1
-                        and members[0].filename == "freshservice-mcp.exe")
+                        and members[0].filename == "freshservice-mcp.exe"
+                        and not members[0].is_dir()
+                        and members[0].file_size > 0)
               if not ok:
                   sys.exit(f"{name} does not carry exactly one root binary member")
+              if len(data) == 0:
+                  sys.exit(f"{name} is empty")
 
           lines = []
           for name in sorted(expected):
@@ -202,9 +214,11 @@ jobs:
         run: |
           set -euo pipefail
           # An interrupted draft for this exact tag is resumed only when its
-          # asset set matches the rebuilt one; published releases or mismatched
-          # drafts stop the run without touching the tag.
-          existing="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft,assets --jq '{draft: .isDraft, assets: [.assets[].name]}' 2>/dev/null || true)"
+          # asset set matches the rebuilt one by NAME AND BYTE SIZE (fetched
+          # back from the draft, not trusted from memory); published
+          # releases or mismatched drafts stop the run without touching the
+          # tag or overwriting any existing draft asset.
+          existing="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft,assets --jq '{draft: .isDraft, assets: [.assets[] | {name: .name, size: .size}]}' 2>/dev/null || true)"
           if [ -n "$existing" ]; then
             echo "existing release state: $existing"
             draft="$(echo "$existing" | python3 -c 'import json,sys; state=json.load(sys.stdin); print(str(state["draft"]).lower())')"
@@ -212,13 +226,19 @@ jobs:
               echo "release $GITHUB_REF_NAME is already published; refusing to modify" >&2
               exit 1
             fi
-            assets="$(echo "$existing" | python3 -c 'import json,sys; print("\n".join(sorted(json.load(sys.stdin)["assets"])))')"
-            rebuilt="$(cd staging && find . -maxdepth 1 -type f -printf '%f\n' | sort)"
-            if [ "$assets" != "$rebuilt" ]; then
-              echo "draft assets do not match the rebuilt set; stopping" >&2
-              diff <(echo "$assets") <(echo "$rebuilt") >&2 || true
-              exit 1
-            fi
+            python3 - "$existing" <<'PY'
+            import json, pathlib, sys
+
+            state = json.loads(sys.argv[1])
+            existing = {asset["name"]: asset["size"] for asset in state["assets"]}
+            staging = pathlib.Path("staging")
+            rebuilt = {path.name: path.stat().st_size for path in staging.iterdir() if path.is_file()}
+            if existing != rebuilt:
+                sys.exit(
+                    "draft assets do not match the rebuilt set by name and size; "
+                    f"stopping: existing={existing} rebuilt={rebuilt}"
+                )
+            PY
           else
             gh release create "$GITHUB_REF_NAME" \
               --repo "$GITHUB_REPOSITORY" \
@@ -226,7 +246,16 @@ jobs:
               --draft \
               --generate-notes
           fi
-          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber staging/*
+          # Upload only assets the draft does not already carry, so a
+          # matching interrupted draft is never silently overwritten.
+          for asset in staging/*; do
+            name="$(basename "$asset")"
+            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq ".assets[].name" | grep -Fxq "$name"; then
+              echo "draft already carries $name; leaving it untouched"
+            else
+              gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "$asset"
+            fi
+          done
       - name: Validate the draft against the contract, then publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

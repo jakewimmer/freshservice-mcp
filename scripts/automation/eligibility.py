@@ -69,7 +69,12 @@ def _version_bump(old: str, new: str) -> tuple[str, list[int], list[int]]:
 
 
 def _patch_changed_pairs(patch: str) -> list[tuple[str, str]]:
-    """Extract (-old, +new) line pairs from a unified diff patch body."""
+    """Extract (-old, +new) line pairs from a unified diff patch body.
+
+    Returns [] when the patch has no balanced -/+ line pairs (empty diffs,
+    pure renames, mode-only or binary changes); every caller treats that as
+    a rejection, never as silent acceptance.
+    """
     removed: list[str] = []
     added: list[str] = []
     for line in patch.splitlines():
@@ -79,7 +84,9 @@ def _patch_changed_pairs(patch: str) -> list[tuple[str, str]]:
             removed.append(line[1:])
         elif line.startswith("+") and not line.startswith("+++"):
             added.append(line[1:])
-    return list(zip(removed, added)) if len(removed) == len(added) else []
+    if not removed or len(removed) != len(added):
+        return []
+    return list(zip(removed, added))
 
 
 def _manifest_version(spec: str) -> str:
@@ -162,8 +169,11 @@ def classify_cargo(
         if lock_before is None or lock_after is None:
             raise Rejected(f"lock diff may only move versions, saw {before!r} -> {after!r}")
         # Attribute the version change to a crate by locating the block in
-        # the surrounding main lock content.
+        # the surrounding lock content: the old version pre-merge, or — for
+        # an already-merged tree under marker-based resume — the new one.
         crate = _lock_crate_for_version(main_lock, lock_before.group(1))
+        if crate is None:
+            crate = _lock_crate_for_version(main_lock, lock_after.group(1))
         if crate is None:
             raise Rejected(f"lock version change {before!r} is not attributable")
         if crate in lock_changes:
@@ -202,7 +212,14 @@ def classify_actions(files: list[dict], tag_lookup) -> str:
     for entry in files:
         if not entry["filename"].startswith(".github/workflows/"):
             raise Rejected(f"actions updates may only touch workflows, saw {entry['filename']}")
-        for before, after in _patch_changed_pairs(entry.get("patch", "")):
+        pairs = _patch_changed_pairs(entry.get("patch") or "")
+        if not pairs:
+            raise Rejected(
+                f"workflow file {entry['filename']!r} carries no parsable "
+                "use-line replacement (empty, binary, rename, or unequal "
+                "diff sides are not attributable)"
+            )
+        for before, after in pairs:
             old_use = USES_LINE.match(before)
             new_use = USES_LINE.match(after)
             if old_use is None or new_use is None:

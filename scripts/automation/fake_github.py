@@ -271,7 +271,7 @@ class FakeGitHub:
         n = r"(?P<number>\d+)"
         table: list[tuple[str, str, Callable[[Any], tuple[int, Any]]]] = [
             (f"repos/{repo}", "GET", lambda b, m=None: self._get_repo()),
-            (f"repos/{repo}/pulls", "GET", lambda b: self._list_pulls()),
+            (f"repos/{repo}/pulls", "GET", self._list_pulls),
             (f"repos/{repo}/pulls", "POST", self._create_pull),
             (f"repos/{repo}/pulls/{n}", "GET", lambda b: self._get_pull(b)),
             (f"repos/{repo}/pulls/{n}/files", "GET", lambda b: self._pull_files(b)),
@@ -304,8 +304,20 @@ class FakeGitHub:
         full = next(iter(self.repos))
         return 200, self.repos[full]
 
-    def _list_pulls(self) -> tuple[int, Any]:
-        return 200, [self._pull_json(pr) for pr in self.pulls.values()]
+    def _list_pulls(self, wrap: _Body) -> tuple[int, Any]:
+        # Real callers filter by head and state; honor both so the flow's
+        # resume discovery behaves as it does hosted.
+        pulls = list(self.pulls.values())
+        head = wrap.query.get("head")
+        if head and ":" in head:
+            branch = head.split(":", 1)[1]
+            pulls = [pr for pr in pulls if pr["head"]["ref"] == branch]
+        elif head:
+            pulls = [pr for pr in pulls if pr["head"]["ref"] == head]
+        state = wrap.query.get("state")
+        if state:
+            pulls = [pr for pr in pulls if pr["state"] == state]
+        return 200, [self._pull_json(pr) for pr in pulls]
 
     def _pull_json(self, pr: dict[str, Any]) -> dict[str, Any]:
         return {k: v for k, v in pr.items() if k not in ("files", "ecosystem", "reviews")}
@@ -395,6 +407,10 @@ class FakeGitHub:
             return 404, {"message": "branch not found"}
         return 200, {"name": name, "commit": {"sha": self.branches[name]}}
 
+    def _blob_sha(self, key: str, content: str) -> str:
+        """Deterministic content-bound blob sha for the fake's CAS checks."""
+        return f"blob{abs(hash((key, content))) % 10**8:08d}"
+
     def _get_contents(self, wrap: _Body) -> tuple[int, Any]:
         path = wrap.match.group("cpath")
         ref = wrap.query.get("ref", "main")
@@ -405,20 +421,35 @@ class FakeGitHub:
 
         return 200, {
             "path": path,
-            "sha": f"blob{abs(hash(key)) % 10**8:08d}",
+            "sha": self._blob_sha(key, self.contents[key]),
             "content": base64.b64encode(self.contents[key].encode()).decode(),
             "encoding": "base64",
         }
 
     def _put_contents(self, wrap: _Body) -> tuple[int, Any]:
         path = wrap.match.group("cpath")
-        ref = wrap.query.get("ref", "main")
         body = wrap.body or {}
+        # Mirrors the real Contents update contract: the write target is the
+        # body's branch (never the query ref), the supplied blob sha is the
+        # compare-and-swap precondition, and the default branch is not
+        # writable through this endpoint in the trusted flow.
+        branch = body.get("branch")
+        if not branch:
+            return 422, {"message": "a branch is required for content updates"}
+        if branch == next(iter(self.repos.values())).get("default_branch", "main"):
+            return 403, {"message": "default-branch writes are not permitted here"}
         import base64
 
+        key = f"{branch}:{path}"
+        current = self.contents.get(key)
+        supplied_sha = body.get("sha")
+        if current is not None and supplied_sha != self._blob_sha(key, current):
+            return 409, {"message": "blob sha does not match the current file"}
         content = base64.b64decode(body.get("content", "")).decode()
-        self.contents[f"{ref}:{path}"] = content
-        return 200, {"content": {"path": path}, "commit": {"sha": f"put{abs(hash((ref, path, content))) % 10**8:08d}"}}
+        self.contents[key] = content
+        commit_sha = f"put{abs(hash((branch, path, content))) % 10**8:08d}"
+        self.branches[branch] = commit_sha
+        return 200, {"content": {"path": path}, "commit": {"sha": commit_sha}}
 
     def _create_ref(self, wrap: _Body) -> tuple[int, Any]:
         body = wrap.body or {}
@@ -446,6 +477,12 @@ class FakeGitHub:
             return 422, {"message": "cannot delete ref"}
         del self.branches[name]
         self.refs_deleted.append(name)
+        # The branch's tree goes with it, exactly like the real API.
+        self.contents = {
+            key: content
+            for key, content in self.contents.items()
+            if key.split(":", 1)[0] != name
+        }
         return 204, None
 
     def _dispatch(self, wrap: _Body) -> tuple[int, Any]:

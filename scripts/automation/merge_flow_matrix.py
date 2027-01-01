@@ -32,7 +32,7 @@ def tag_lookup_for(fake: fg.FakeGitHub):
 
 
 def journal_writes(fake: fg.FakeGitHub) -> list[dict]:
-    writes = {"POST", "PUT", "DELETE"}
+    writes = {"POST", "PUT", "PATCH", "DELETE"}
     return [entry for entry in fake.journal if entry["method"] in writes]
 
 
@@ -201,6 +201,119 @@ def run() -> int:
                                 pr_number=number_g, head_sha=fake_g.pulls[number_g]["head"]["sha"])
     check("lock/manifest mismatch rejected", "mismatch" in steps.get("reason", ""), str(steps))
     check("mismatch performs no writes", journal_writes(fake_g) == [], str(journal_writes(fake_g)))
+
+    # -- contents writes are branch-scoped; main is untouched until merge ----
+    fake_h, number_h = fg.cargo_scenario()
+    head_h = fake_h.pulls[number_h]["head"]["sha"]
+    fake_h.seed_check_runs(fg._hex_sha(4), REQUIRED_JOBS)
+    # Stop the flow at the bump merge: the version writes must have landed
+    # on the bump branch ONLY, and the Contents PUT bodies must target that
+    # branch explicitly.
+    fake_h.fail_on(r"pulls/2/merge", status=409, body={"message": "drift"})
+    try:
+        merge_flow.run_flow(api_for(fake_h), registry_for(fake_h), tag_lookup_for(fake_h),
+                            pr_number=number_h, head_sha=head_h)
+        failures.append("stopped bump merge: expected FlowError")
+    except merge_flow.FlowError:
+        pass
+    branch_h = merge_flow.bump_branch_for(fake_h.branches["main"])
+    put_bodies = [
+        entry for entry in fake_h.journal
+        if entry["method"] == "PUT" and "/contents/" in entry["path"]
+    ]
+    check("both bump files written via the Contents API", len(put_bodies) == 2,
+          str([entry["path"] for entry in put_bodies]))
+    for entry in put_bodies:
+        check("Contents PUT names the bump branch in the body",
+              entry["body"].get("branch") == branch_h, str(entry["body"].get("branch")))
+    check("main still carries the pre-bump version",
+          'version = "0.1.0"' in fake_h.contents["main:Cargo.toml"],
+          fake_h.contents["main:Cargo.toml"][:80])
+    check("bump branch carries the bumped version",
+          'version = "0.1.1"' in fake_h.contents[f"{branch_h}:Cargo.toml"],
+          fake_h.contents[f"{branch_h}:Cargo.toml"][:80])
+
+    # -- polling waits out pending checks and fails terminal red -------------
+    fake_i, number_i = fg.cargo_scenario()
+    sha_i = fake_i.pulls[number_i]["head"]["sha"]
+
+    class PendingThenGreen(github_api.Transport):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def request(self, method, url, body, token):  # noqa: ANN001, ANN401
+            self.calls += 1
+            if self.calls == 1:
+                return 200, {"check_runs": [
+                    {"name": job, "status": "in_progress", "conclusion": None}
+                    for job in REQUIRED_JOBS
+                ]}
+            return 200, {"check_runs": [
+                {"name": job, "status": "completed", "conclusion": "success"}
+                for job in REQUIRED_JOBS
+            ]}
+
+    merge_flow.wait_for_checks(
+        github_api.GitHubApi("http://api.test", "o/r", transport=PendingThenGreen()),
+        sha_i, attempts=3, delay_seconds=0.0,
+    )
+    class PendingForever(github_api.Transport):
+        def request(self, method, url, body, token):  # noqa: ANN001, ANN401
+            return 200, {"check_runs": [
+                {"name": job, "status": "queued", "conclusion": None}
+                for job in REQUIRED_JOBS
+            ]}
+
+    try:
+        merge_flow.wait_for_checks(
+            github_api.GitHubApi("http://api.test", "o/r", transport=PendingForever()),
+            sha_i, attempts=2, delay_seconds=0.0,
+        )
+        failures.append("pending forever: expected FlowError")
+    except merge_flow.FlowError as error:
+        check("pending checks exhaust the bounded wait", "did not all complete" in str(error), str(error))
+    class TerminalRed(github_api.Transport):
+        def request(self, method, url, body, token):  # noqa: ANN001, ANN401
+            return 200, {"check_runs": [
+                {"name": job, "status": "completed", "conclusion": "success"}
+                for job in REQUIRED_JOBS[:3]
+            ] + [{"name": REQUIRED_JOBS[3], "status": "completed", "conclusion": "failure"}]}
+
+    try:
+        merge_flow.wait_for_checks(
+            github_api.GitHubApi("http://api.test", "o/r", transport=TerminalRed()),
+            sha_i, attempts=3, delay_seconds=0.0,
+        )
+        failures.append("terminal red: expected FlowError")
+    except merge_flow.FlowError as error:
+        check("terminal red fails immediately", "not green" in str(error), str(error))
+
+    # -- non-conflict 422 on branch creation stops without deleting ----------
+    fake_j, number_j = fg.cargo_scenario()
+    head_j = fake_j.pulls[number_j]["head"]["sha"]
+    fake_j.seed_check_runs(fg._hex_sha(4), REQUIRED_JOBS)
+    fake_j.fail_on(r"git/refs", status=422, body={"message": "validation failed"}, method="POST")
+    try:
+        merge_flow.run_flow(api_for(fake_j), registry_for(fake_j), tag_lookup_for(fake_j),
+                            pr_number=number_j, head_sha=head_j)
+        failures.append("non-conflict 422: expected an error")
+    except (merge_flow.FlowError, github_api.ApiError) as error:
+        check("non-conflict 422 surfaces", "validation failed" in str(error), str(error))
+    check("non-conflict 422 deletes nothing", fake_j.refs_deleted == [], str(fake_j.refs_deleted))
+
+    # -- duplicate ACTIONS delivery never starts a bump ----------------------
+    fake_k, number_k = fg.actions_scenario()
+    head_k = fake_k.pulls[number_k]["head"]["sha"]
+    merge_flow.run_flow(api_for(fake_k), registry_for(fake_k), tag_lookup_for(fake_k),
+                        pr_number=number_k, head_sha=head_k)
+    check("actions merge recorded", fake_k.pulls[number_k]["merged"] is True)
+    writes_before = len(journal_writes(fake_k))
+    steps = merge_flow.run_flow(api_for(fake_k), registry_for(fake_k), tag_lookup_for(fake_k),
+                                pr_number=number_k, head_sha=head_k)
+    check("duplicate actions delivery performs no writes",
+          len(journal_writes(fake_k)) == writes_before, str(steps))
+    check("duplicate actions delivery reports ineligibility",
+          "not eligible" in steps.get("reason", ""), str(steps))
 
     if failures:
         for failure in failures:

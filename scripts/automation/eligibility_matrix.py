@@ -72,6 +72,28 @@ def expect_reject(name: str, failures: list[str], fake: fg.FakeGitHub, number: i
             failures.append(f"{name}: rejection lacks {needle!r}: {error}")
 
 
+def journal_writes(fake: fg.FakeGitHub) -> list[dict]:
+    writes = {"POST", "PUT", "PATCH", "DELETE"}
+    return [entry for entry in fake.journal if entry["method"] in writes]
+
+
+def assert_no_writes(name: str, failures: list[str], fake: fg.FakeGitHub) -> None:
+    """Every negative case must leave the complete mutating journal empty."""
+    writes = journal_writes(fake)
+    if writes:
+        failures.append(f"{name}: expected zero writes, journal has {writes}")
+
+
+def expect_reject(name: str, failures: list[str], fake: fg.FakeGitHub, number: int, needle: str, **kwargs) -> None:
+    try:
+        verdict = decide(fake, number, **kwargs)
+        failures.append(f"{name}: expected rejection, got {verdict}")
+    except eligibility.Rejected as error:
+        if needle not in str(error):
+            failures.append(f"{name}: rejection lacks {needle!r}: {error}")
+    assert_no_writes(name, failures, fake)
+
+
 def run() -> int:
     failures: list[str] = []
 

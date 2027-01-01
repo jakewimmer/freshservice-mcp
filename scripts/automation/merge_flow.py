@@ -35,7 +35,8 @@ def bump_branch_for(merge_sha: str) -> str:
 
 
 def find_open_pr_by_head(api: GitHubApi, head_branch: str) -> int | None:
-    for pr in api.get("/pulls"):
+    owner, _, _ = api.repo.partition("/")
+    for pr in api.get(f"/pulls?head={owner}:{head_branch}&state=open"):
         if (pr.get("head") or {}).get("ref") == head_branch and pr.get("state") == "open":
             return pr["number"]
     return None
@@ -44,14 +45,14 @@ def find_open_pr_by_head(api: GitHubApi, head_branch: str) -> int | None:
 def _ensure_branch(api: GitHubApi, branch: str, merge_sha: str) -> None:
     """Create the temp bump branch, rebuilding any interrupted leftover.
 
-    A previous attempt may have died between branch creation and the content
-    writes; the branch is deleted and recreated from the verified merge
-    commit so the rebuilt state is deterministic.
+    Only a confirmed already-exists conflict (the durable marker of a
+    previous attempt) may trigger the delete-and-recreate; any other 422
+    stops the flow rather than deleting an unknown ref.
     """
     try:
         api.post("/git/refs", {"ref": f"refs/heads/{branch}", "sha": merge_sha})
     except ApiError as error:
-        if error.status != 422:
+        if error.status != 422 or "already exists" not in error.message:
             raise
         api.delete(f"/git/refs/heads/{branch}")
         api.post("/git/refs", {"ref": f"refs/heads/{branch}", "sha": merge_sha})
@@ -86,24 +87,34 @@ def bump_payloads(toml: str, lock: str) -> tuple[str, str, str]:
     return new_toml, new_lock, new_version
 
 
-def wait_for_checks(api: GitHubApi, sha: str, *, attempts: int = 30, delay_seconds: float = 2.0) -> None:
-    """Poll until every required check run on sha is green, or stop."""
+def wait_for_checks(api: GitHubApi, sha: str, *, attempts: int = 60, delay_seconds: float = 10.0) -> None:
+    """Poll until every required check run on sha is green, or stop.
+
+    Pending (missing or queued/in-progress) runs keep the wait bounded;
+    a completed non-success conclusion fails immediately, and the whole
+    wait gives up after `attempts` polls.
+    """
+    missing: list[str] = []
     for _ in range(attempts):
         runs = api.get(f"/commits/{sha}/check-runs")
         by_name = {run["name"]: run for run in runs.get("check_runs", [])}
         missing = [job for job in REQUIRED_JOBS if job not in by_name]
-        if not missing:
+        pending = [
+            f"{job}={by_name[job].get('status')!r}"
+            for job in REQUIRED_JOBS
+            if job in by_name and by_name[job].get("status") != "completed"
+        ]
+        if not missing and not pending:
             bad = [
                 f"{job}={by_name[job].get('conclusion')!r}"
                 for job in REQUIRED_JOBS
-                if by_name[job].get("status") != "completed"
-                or by_name[job].get("conclusion") != "success"
+                if by_name[job].get("conclusion") != "success"
             ]
             if not bad:
                 return
             raise FlowError(f"checks not green on {sha}: {', '.join(bad)}")
         time.sleep(delay_seconds)
-    raise FlowError(f"checks on {sha} did not all appear in time: missing {missing}")
+    raise FlowError(f"checks on {sha} did not all complete in time: missing {missing}")
 
 
 def run_flow(
@@ -115,10 +126,14 @@ def run_flow(
     head_sha: str,
     workflow_name: str = "ci.yml",
     required_jobs: list[str] | None = None,
-    poll_attempts: int = 1,
-    poll_delay_seconds: float = 0.0,
+    poll_attempts: int = 60,
+    poll_delay_seconds: float = 10.0,
 ) -> dict:
-    """Execute the full trusted flow for one pull request."""
+    """Execute the full trusted flow for one pull request.
+
+    The polling defaults match hosted CI (dispatched workflows take
+    minutes); tests override them for fast deterministic runs.
+    """
     required_jobs = required_jobs or REQUIRED_JOBS
     poll = {"workflow_name": workflow_name, "poll_attempts": poll_attempts, "poll_delay_seconds": poll_delay_seconds}
     steps: dict = {"approved": False, "merged": False, "bump": None}
@@ -137,7 +152,9 @@ def run_flow(
             expected_head_sha=head_sha,
         )
     except eligibility.Rejected as rejection:
-        resumed = _resume_from_marker(api, pr_number, poll)
+        resumed = _resume_from_marker(
+            api, pr_number, poll, registry_lookup, tag_lookup, required_jobs
+        )
         if resumed is None:
             steps["reason"] = f"not eligible: {rejection}"
             return steps
@@ -180,11 +197,14 @@ def run_flow(
     return steps
 
 
-def _resume_from_marker(api: GitHubApi, pr_number: int, poll_kwargs: dict) -> tuple[str, dict] | None:
-    """Detect an interrupted bump for an already-merged dependency PR.
+def _resume_from_marker(api: GitHubApi, pr_number: int, poll_kwargs: dict, registry_lookup, tag_lookup, required_jobs: list[str]) -> tuple[str, dict] | None:
+    """Detect an interrupted Cargo bump for an already-merged dependency PR.
 
     The durable marker is main sitting exactly at the dependency merge
-    commit; anything else is drift and stays ineligible.
+    commit, AND the merged pull request re-verifying as an eligible Cargo
+    dependency update against the still-fetchable diff. Anything else —
+    Actions-only merges, non-Dependency authors, drifted main — never
+    resumes and performs no writes.
     """
     try:
         pr = api.get(f"/pulls/{pr_number}")
@@ -193,8 +213,22 @@ def _resume_from_marker(api: GitHubApi, pr_number: int, poll_kwargs: dict) -> tu
     merge_sha = pr.get("merge_commit_sha")
     if not pr.get("merged") or not merge_sha:
         return None
+    if (pr.get("user") or {}).get("login") != eligibility.DEPENDABOT_ACTOR:
+        return None
+    if (pr.get("base") or {}).get("ref") != "main":
+        return None
     main_sha = api.get("/branches/main")["commit"]["sha"]
     if main_sha != merge_sha:
+        return None
+    # Re-verify the merged diff as a Cargo dependency update: the provenance
+    # guarantee must hold for the resume path exactly as it did pre-merge.
+    try:
+        files = api.get(f"/pulls/{pr_number}/files")
+        main_toml = api.get_contents("main", "Cargo.toml") or ""
+        main_lock = api.get_contents("main", "Cargo.lock") or ""
+        if eligibility.classify_cargo(files, main_toml, main_lock, registry_lookup) != "cargo":
+            return None
+    except eligibility.Rejected:
         return None
     return merge_sha, _ensure_bump(api, merge_sha, **poll_kwargs)
 
@@ -228,13 +262,26 @@ def _ensure_bump(
             "Bump version for merged dependency update\n\n"
             f"Dependency merge {merge_sha}; automated patch bump to {new_version}."
         )
+        # The Contents update API targets its branch through the body (the
+        # query ref is read-side only); the blob SHA is the update
+        # precondition.
         api.put(
             f"/contents/Cargo.toml?ref={branch}",
-            {"message": message, "content": _encode(new_toml), "sha": toml_sha},
+            {
+                "message": message,
+                "content": _encode(new_toml),
+                "sha": toml_sha,
+                "branch": branch,
+            },
         )
         api.put(
             f"/contents/Cargo.lock?ref={branch}",
-            {"message": message, "content": _encode(new_lock), "sha": lock_sha},
+            {
+                "message": message,
+                "content": _encode(new_lock),
+                "sha": lock_sha,
+                "branch": branch,
+            },
         )
         bump_pr = api.post(
             "/pulls",
