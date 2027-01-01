@@ -382,7 +382,10 @@ mod tests {
             measured - 1
         );
         let receipt_text = serde_json::to_string(&result).expect("text");
-        assert!(receipt_text.contains(&deep.display().to_string()));
+        // The receipt reports the exchange's own (canonicalized) root: on
+        // Windows the canonical form carries a verbatim prefix that differs
+        // from the joined display path, so assert against the exchange root.
+        assert!(receipt_text.contains(exchange.root().display().to_string().as_str()));
     }
 
     #[test]

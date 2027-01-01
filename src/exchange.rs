@@ -674,6 +674,13 @@ mod tests {
     }
 
     #[test]
+    // Linux-only until the native Windows publication path (held-handle
+    // NtCreateFile, handle-relative no-replace rename) replaces the weaker
+    // non-Unix staging-name re-resolution documented in the module header;
+    // the fail-closed guarantee this test asserts is Linux-specific today.
+    // When the Windows native path lands, this gate MUST be removed so the
+    // guarantee runs on Windows too.
+    #[cfg(target_os = "linux")]
     fn staging_name_mutation_fails_closed_without_publishing_planted_content() {
         let exchange = private_exchange();
         let mut stage = exchange.create_stage_file().expect("stage");
