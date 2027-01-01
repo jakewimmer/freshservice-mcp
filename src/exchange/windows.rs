@@ -324,7 +324,10 @@ pub(super) fn create_stage(root: &OwnedHandle, name: &str) -> Result<File, Stage
     let handle = nt_open_rooted(
         root,
         name,
-        FILE_GENERIC_WRITE | DELETE,
+        // FILE_READ_ATTRIBUTES is required for the post-open regular-file
+        // verification (GetFileInformationByHandle); FILE_GENERIC_WRITE does
+        // not include it.
+        FILE_GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_DELETE,
         FILE_CREATE,
     )
