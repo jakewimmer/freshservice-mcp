@@ -357,7 +357,7 @@ pub(super) fn create_stage(root: &OwnedHandle, name: &str) -> Result<File, Stage
 /// inode, and publication fails closed instead of publishing planted
 /// replacement content.
 pub(super) fn link_stage(
-    root: &OwnedHandle,
+    root_path: &std::path::Path,
     stage: &File,
     final_name: &str,
 ) -> Result<(), LinkError> {
@@ -373,9 +373,25 @@ pub(super) fn link_stage(
             "failed to publish the file: the staged file was unlinked while staged".to_owned(),
         ));
     }
-    let wide = wide_name(final_name);
+    let wide = {
+        // RootDirectory-relative rename through SetFileInformationByHandle is
+        // rejected with ERROR_INVALID_PARAMETER on current Windows (both the
+        // POSIX and legacy classes), so the target is named by its full NT
+        // path instead. The staged SOURCE is still the held handle; naming
+        // the TARGET by path matches the Unix linkat publication shape, and
+        // with no-replace set an existing target of any kind fails closed.
+        let full = format!(
+            "\\\\??\\\\{}",
+            root_path
+                .join(final_name)
+                .display()
+                .to_string()
+                .replace('/', "\\")
+        );
+        full.encode_utf16().collect::<Vec<u16>>()
+    };
     // FILE_RENAME_INFO is variable-length: the repr(C) header plus the
-    // UTF-16 final name after the trailing [u16; 1] placeholder. The extra
+    // UTF-16 final path after the trailing [u16; 1] placeholder. The extra
     // header slack keeps the buffer at least as large as the API requires.
     let mut buffer = vec![0u8; size_of::<FILE_RENAME_INFO>() + wide.len() * 2];
     // SAFETY: buffer is one allocation sized for the header plus the name;
@@ -388,7 +404,7 @@ pub(super) fn link_stage(
         // first so the flag value lands last.
         (*info).Anonymous.ReplaceIfExists = replace;
         (*info).Anonymous.Flags = flags;
-        (*info).RootDirectory = root.as_raw_handle();
+        (*info).RootDirectory = std::ptr::null_mut();
         (*info).FileNameLength = (wide.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(wide.as_ptr(), (*info).FileName.as_mut_ptr(), wide.len());
     };

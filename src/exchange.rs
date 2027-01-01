@@ -409,7 +409,7 @@ impl Exchange {
     /// staged file was unlinked while staged.
     #[cfg(windows)]
     fn link_stage(&self, stage: &StagedFile, final_name: &str) -> Result<(), LinkError> {
-        windows::link_stage(&self.root_handle, &stage.file, final_name)
+        windows::link_stage(&self.root, &stage.file, final_name)
     }
 
     /// Non-Unix-non-Windows publish: `hard_link` fails when the destination
