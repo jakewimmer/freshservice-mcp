@@ -1147,7 +1147,7 @@ mod tests {
         let exchange_root = temp.path().join("exchange");
         std::fs::create_dir(&exchange_root).expect("create exchange root");
         let exchange = Exchange::open(Some(&exchange_root)).expect("open exchange root");
-        let child_junction = exchange.root().join("child-junction.txt");
+        let child_junction = exchange.root().join("child-junction-.txt");
         let target = outside.display().to_string();
         let link = child_junction.display().to_string();
         let status = std::process::Command::new("cmd")
@@ -1156,7 +1156,7 @@ mod tests {
             .expect("run mklink junction command");
         assert!(status.success(), "mklink /J must create the child junction");
 
-        let read = exchange.read_input("child-junction.txt", 1024);
+        let read = exchange.read_input("child-junction-.txt", 1024);
         assert!(
             matches!(read, Err(Error::ExchangeNotRegular { .. })),
             "reading a child junction must fail closed: {read:?}"
