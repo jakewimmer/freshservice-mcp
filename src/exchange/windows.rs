@@ -197,7 +197,12 @@ pub(super) fn open_root(root: &Path) -> Result<OwnedHandle, Error> {
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            GENERIC_READ,
+            // Read AND write: handle-relative child creation (FILE_ADD_FILE
+            // via GENERIC_WRITE) and later renames under this root require
+            // the directory handle itself to hold write access; a read-only
+            // root handle makes every staging creation fail with
+            // ERROR_ACCESS_DENIED. Delete access is not requested.
+            GENERIC_READ | GENERIC_WRITE,
             // Shared read/write keeps enumeration and entry creation by
             // others working while the handle is held (Unix parity: a root
             // writer can always touch names); delete stays unshared so the
