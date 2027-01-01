@@ -52,17 +52,17 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, NTSTATUS, STATUS_FILE_IS_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
-    UNICODE_STRING, WIN32_ERROR,
+    ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_INVALID_PARAMETER, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, STATUS_FILE_IS_A_DIRECTORY,
+    STATUS_OBJECT_NAME_COLLISION, UNICODE_STRING, WIN32_ERROR,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
     FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_TYPE_DISK, FileDispositionInfo, FileRenameInfoEx, GetFileInformationByHandle, GetFileType,
-    OPEN_EXISTING, SetFileInformationByHandle,
+    FILE_TYPE_DISK, FileDispositionInfo, FileRenameInfo, FileRenameInfoEx,
+    GetFileInformationByHandle, GetFileType, OPEN_EXISTING, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -382,15 +382,23 @@ pub(super) fn link_stage(
     // the pointer writes stay inside it, and the struct is repr(C) with a
     // trailing [u16; 1] name array, so copying wide.len() units past
     // FileName[0] is in bounds.
-    unsafe {
+    let fill = |buffer: &mut [u8], flags: u32, replace: u8| unsafe {
         let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-        // POSIX semantics, no REPLACE_IF_EXISTS bit: fail if the target
-        // exists rather than replace it.
-        (*info).Anonymous.Flags = FILE_RENAME_POSIX_SEMANTICS;
+        // ReplaceIfExists shares the union's low byte with Flags: write it
+        // first so the flag value lands last.
+        (*info).Anonymous.ReplaceIfExists = replace;
+        (*info).Anonymous.Flags = flags;
         (*info).RootDirectory = root.as_raw_handle();
         (*info).FileNameLength = (wide.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(wide.as_ptr(), (*info).FileName.as_mut_ptr(), wide.len());
-    }
+    };
+    // Preferred: FileRenameInfoEx with POSIX semantics and no REPLACE bit —
+    // atomic, fails if the target exists. Some Windows versions reject the
+    // POSIX-relative combination with ERROR_INVALID_PARAMETER; fall back to
+    // the plan's literal mechanism, FileRenameInfo with ReplaceIfExists
+    // false, which is also no-replace and fails closed on an existing
+    // target. Both map an existing target to the collision retry path.
+    fill(&mut buffer, FILE_RENAME_POSIX_SEMANTICS, 0);
     // SAFETY: the rename-information buffer size matches the call, and the
     // handle is the caller's live staged file opened with DELETE access.
     let renamed = unsafe {
@@ -400,6 +408,20 @@ pub(super) fn link_stage(
             buffer.as_ptr().cast::<c_void>(),
             buffer.len() as u32,
         )
+    };
+    let renamed = if renamed == 0 && unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
+        fill(&mut buffer, 0, 0);
+        // SAFETY: as above; the buffer is refilled for the legacy class.
+        unsafe {
+            SetFileInformationByHandle(
+                stage.as_raw_handle(),
+                FileRenameInfo,
+                buffer.as_ptr().cast::<c_void>(),
+                buffer.len() as u32,
+            )
+        }
+    } else {
+        renamed
     };
     if renamed == 0 {
         // SAFETY: GetLastError is captured immediately after the failed
