@@ -86,7 +86,7 @@ Spilled files live in the exchange directory (private temp root by default, remo
 
 ## Platform notes
 
-Unix (Linux) uses directory-handle-rooted file operations (`openat` with `O_NOFOLLOW`, `linkat` no-clobber publication); non-Unix platforms fall back to checked std operations with narrower guarantees documented in the source. CI builds and smokes all three release targets (x86_64 Linux, Apple Silicon, x86_64 Windows).
+Unix (Linux) uses directory-handle-rooted file operations (`openat` with `O_NOFOLLOW`, `linkat` no-clobber publication); Windows uses equivalent native primitives (a held root handle, handle-relative `NtCreateFile` child opens that refuse reparse points, and an atomic no-replace POSIX rename of the staged handle). Other platforms fall back to checked std operations with narrower guarantees documented in the source. CI builds and smokes all three release targets (x86_64 Linux, Apple Silicon, x86_64 Windows).
 
 ## Troubleshooting
 

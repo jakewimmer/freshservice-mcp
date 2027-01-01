@@ -37,6 +37,19 @@ tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.7", default-features = false, features = ["std", "fs"] }
 
+# Native Windows confinement for the attachment exchange directory: a held
+# root handle (CreateFileW with backup-semantics + reparse-point flags),
+# handle-relative child opens via NtCreateFile, and a no-replace POSIX rename
+# via SetFileInformationByHandle, matching the Unix openat/linkat guarantees.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.101.0", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
+
 [dev-dependencies]
 rcgen = "=0.14.12"
 rmcp = { version = "=3.17.1", features = ["client"] }

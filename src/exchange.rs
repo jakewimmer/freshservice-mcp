@@ -10,9 +10,13 @@
 //! rejects symlinks (`O_NOFOLLOW`) and nonregular files without a
 //! check-then-reopen window, and publishing is atomic via `linkat` with
 //! no-clobber semantics so a file never appears at its final name partially
-//! written and an existing file is never replaced. On other platforms the
-//! same operations run through std with pre-open metadata checks; those
-//! weaker guarantees are documented in the README rather than hidden.
+//! written and an existing file is never replaced. On Windows the same
+//! guarantees hold through native primitives in `exchange::windows`: a held
+//! root handle, handle-relative `NtCreateFile` child opens that refuse
+//! reparse points and nonregular files by handle, and an atomic no-replace
+//! POSIX rename of the staged handle. Other platforms run through std with
+//! pre-open metadata checks; those weaker guarantees are documented in the
+//! README rather than hidden.
 //!
 //! # Platform trust boundary for publication
 //!
@@ -29,13 +33,18 @@
 //! not immunity: a writer who can open that same inode could still mutate its
 //! content); if a mutator replaces the staging name — removing the last link
 //! — the held inode becomes deleted and the kernel refuses the link, so
-//! publication fails closed instead of publishing planted content. On other
-//! Unix targets the staging name is re-resolved at link time; there, a
-//! mutator able to replace the staging name could substitute published
-//! content, so those platforms must only be used where the exchange root is
-//! protected from third-party writers. The staged file is always removed by
-//! name after publication; on Linux the publication itself never depended on
-//! that name.
+//! publication fails closed instead of publishing planted content. On
+//! Windows the publish renames the held staging handle with POSIX
+//! semantics, and publication first verifies by handle that the staged file
+//! still owns a name (link count at least one), so a POSIX-style unlink of
+//! the staging name equally leaves the held handle referring to a deleted
+//! inode and publication fails closed. On other Unix targets the staging
+//! name is re-resolved at link time; there, a mutator able to replace the
+//! staging name could substitute published content, so those platforms must
+//! only be used where the exchange root is protected from third-party
+//! writers. The staged file is removed by name after publication on Unix;
+//! on Windows the rename itself retires the stage name and failure cleanup
+//! deletes the staged file by handle.
 
 use std::fs::File;
 use std::io::Write as _;
@@ -45,6 +54,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::error::Error;
 use crate::identifiers::sanitize_file_name;
 use crate::limits::{BINARY_AGGREGATE_LIMIT, EXCHANGE_RANDOM_BYTES};
+
+/// Native Windows imp for the rooted file primitives; see its module
+/// documentation for the Windows trust boundary.
+#[cfg(windows)]
+mod windows;
 
 /// A file published into the exchange directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +76,11 @@ pub struct Exchange {
     /// Directory handle for the root, held open for the process lifetime.
     #[cfg(unix)]
     dir_fd: std::os::fd::OwnedFd,
+    /// Held root handle for handle-relative child opens (the Windows
+    /// native path). Dropped before the private temp root so teardown
+    /// never races the held handle.
+    #[cfg(windows)]
+    root_handle: std::os::windows::io::OwnedHandle,
     /// Present only for the private lifetime; dropping it removes the tree.
     _temp: Option<tempfile::TempDir>,
     persists: bool,
@@ -104,10 +123,14 @@ impl Exchange {
         restrict_root_permissions(&root)?;
         #[cfg(unix)]
         let dir_fd = open_root_dir(&root)?;
+        #[cfg(windows)]
+        let root_handle = windows::open_root(&root)?;
         Ok(Self {
             root,
             #[cfg(unix)]
             dir_fd,
+            #[cfg(windows)]
+            root_handle,
             _temp: Some(temp),
             persists: false,
         })
@@ -129,10 +152,14 @@ impl Exchange {
         })?;
         #[cfg(unix)]
         let dir_fd = open_root_dir(&canonical)?;
+        #[cfg(windows)]
+        let root_handle = windows::open_root(&canonical)?;
         Ok(Self {
             root: canonical,
             #[cfg(unix)]
             dir_fd,
+            #[cfg(windows)]
+            root_handle,
             _temp: None,
             persists: true,
         })
@@ -191,7 +218,19 @@ impl Exchange {
         namer: &dyn Fn() -> String,
     ) -> Result<PublishedFile, Error> {
         let publish_result = self.write_and_publish(&stage, stem, extension, bytes, namer);
-        // Remove the stage name regardless of outcome.
+        // Stage cleanup differs by publication primitive. Unix links a
+        // new name onto the staged inode, so the stage name survives the
+        // publication and is removed by name. Windows renames the staged
+        // inode itself, so on success the stage name is already retired;
+        // on failure the staged file is deleted by handle, never by its
+        // possibly-swapped name.
+        #[cfg(windows)]
+        {
+            if publish_result.is_err() {
+                windows::dispose_stage(&stage.file);
+            }
+        }
+        #[cfg(not(windows))]
         self.remove_stage(&stage.name);
         let final_name = publish_result?;
         Ok(PublishedFile {
@@ -275,6 +314,7 @@ impl Exchange {
         })
     }
 
+    #[cfg(not(windows))]
     fn remove_stage(&self, stage_name: &str) {
         self.unlink(stage_name);
     }
@@ -298,7 +338,17 @@ impl Exchange {
         })
     }
 
-    #[cfg(not(unix))]
+    /// Windows staging create: a handle-relative `NtCreateFile` with
+    /// `FILE_CREATE` (exclusive) and reparse-point refusal; see
+    /// `exchange::windows`.
+    #[cfg(windows)]
+    fn create_stage(&self, name: &str) -> Result<File, StageError> {
+        windows::create_stage(&self.root_handle, name)
+    }
+
+    /// Non-Unix-non-Windows staging create: std exclusive create; the
+    /// platform trust boundary note documents the weaker guarantees.
+    #[cfg(not(any(unix, windows)))]
     fn create_stage(&self, name: &str) -> Result<File, StageError> {
         File::options()
             .write(true)
@@ -352,10 +402,20 @@ impl Exchange {
         })
     }
 
-    /// Non-Unix publish: `hard_link` fails when the destination exists, which
-    /// preserves the no-clobber property; the atomic-visibility window is
-    /// narrower than Unix `linkat` and documented in the README.
-    #[cfg(not(unix))]
+    /// Windows publish: an atomic no-replace rename of the staged handle
+    /// to the final name (`FileRenameInfoEx` with POSIX semantics, no
+    /// replace bit), so the published file is exactly the staged inode and
+    /// an existing final name is never replaced. Fails closed when the
+    /// staged file was unlinked while staged.
+    #[cfg(windows)]
+    fn link_stage(&self, stage: &StagedFile, final_name: &str) -> Result<(), LinkError> {
+        windows::link_stage(&self.root_handle, &stage.file, final_name)
+    }
+
+    /// Non-Unix-non-Windows publish: `hard_link` fails when the destination
+    /// exists, which preserves the no-clobber property; the atomic-visibility
+    /// window is narrower than Unix `linkat` and documented in the README.
+    #[cfg(not(any(unix, windows)))]
     fn link_stage(&self, stage: &StagedFile, final_name: &str) -> Result<(), LinkError> {
         std::fs::hard_link(self.root.join(&stage.name), self.root.join(final_name)).map_err(|e| {
             match e.kind() {
@@ -370,7 +430,7 @@ impl Exchange {
         let _ = rustix::fs::unlinkat(&self.dir_fd, name, rustix::fs::AtFlags::empty());
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     fn unlink(&self, name: &str) {
         let _ = std::fs::remove_file(self.root.join(name));
     }
@@ -413,10 +473,19 @@ impl Exchange {
         Ok(unsafe { File::from_raw_fd(fd.into_raw_fd()) })
     }
 
-    /// Non-Unix input open: metadata checks before the open (a documented
-    /// check-then-use window; the exchange root is operator or session
-    /// private, which is the compensating control).
-    #[cfg(not(unix))]
+    /// Windows input open: handle-relative `NtCreateFile` read open with
+    /// reparse-point refusal, a regular-file check by handle, and the size
+    /// bound enforced from handle metadata before any read; see
+    /// `exchange::windows`.
+    #[cfg(windows)]
+    fn open_regular(&self, name: &str, max_bytes: usize) -> Result<File, Error> {
+        windows::open_regular(&self.root_handle, name, max_bytes)
+    }
+
+    /// Non-Unix-non-Windows input open: metadata checks before the open (a
+    /// documented check-then-use window; the exchange root is operator or
+    /// session private, which is the compensating control).
+    #[cfg(not(any(unix, windows)))]
     fn open_regular(&self, name: &str, max_bytes: usize) -> Result<File, Error> {
         let path = self.root.join(name);
         let metadata = std::fs::symlink_metadata(&path).map_err(|e| Error::ExchangeRead {
@@ -440,6 +509,10 @@ impl Exchange {
 }
 
 struct StagedFile {
+    /// Stage name. The Unix and non-Windows cleanup paths read it; the
+    /// Windows cleanup deletes by handle instead, so outside tests only
+    /// the constructors set it there.
+    #[cfg_attr(windows, allow(dead_code))]
     name: String,
     file: File,
 }
@@ -674,13 +747,11 @@ mod tests {
     }
 
     #[test]
-    // Linux-only until the native Windows publication path (held-handle
-    // NtCreateFile, handle-relative no-replace rename) replaces the weaker
-    // non-Unix staging-name re-resolution documented in the module header;
-    // the fail-closed guarantee this test asserts is Linux-specific today.
-    // When the Windows native path lands, this gate MUST be removed so the
-    // guarantee runs on Windows too.
-    #[cfg(target_os = "linux")]
+    // Cross-platform since the native Windows publication path (held
+    // handle, no-replace rename) landed: the rename is issued from the
+    // STAGED inode, so a swapped staging name cannot substitute content on
+    // either platform. The mutation mechanics differ per platform (see the
+    // setup below); the assertion is identical.
     fn staging_name_mutation_fails_closed_without_publishing_planted_content() {
         let exchange = private_exchange();
         let mut stage = exchange.create_stage_file().expect("stage");
@@ -688,9 +759,20 @@ mod tests {
         stage.file.sync_all().expect("sync held");
         // Replace the staging NAME with a different inode (unlink + create;
         // plain truncation would mutate the held inode itself). The held
-        // descriptor then refers to a deleted inode, and the fd-based link
-        // must refuse to publish anything rather than publish the name's
-        // planted content.
+        // descriptor then refers to a deleted inode, and the handle-based
+        // publication must refuse to publish anything rather than publish
+        // the name's planted content.
+        #[cfg(windows)]
+        {
+            // The held stage handle shares delete access (Unix threat-model
+            // parity: a root writer can unlink a staging name), so the
+            // removal must use POSIX unlink semantics: a classic
+            // DeleteFile would leave the name reserved until the last
+            // handle closes and the re-create below could not succeed.
+            posix_unlink_by_name(&exchange.root().join(&stage.name))
+                .expect("posix unlink the stage name");
+        }
+        #[cfg(not(windows))]
         std::fs::remove_file(exchange.root().join(&stage.name)).expect("remove stage name");
         std::fs::write(exchange.root().join(&stage.name), b"planted content")
             .expect("replace stage name");
@@ -703,6 +785,67 @@ mod tests {
         );
         // The held inode itself is intact for diagnostics.
         drop(stage);
+    }
+
+    /// POSIX-style unlink by name for the staging-mutation test: open the
+    /// name with delete access and dispose of it with POSIX semantics, so
+    /// the name disappears immediately while the held stage handle keeps
+    /// referring to the now-deleted inode.
+    #[cfg(windows)]
+    fn posix_unlink_by_name(path: &std::path::Path) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt as _;
+        use std::os::windows::io::{AsRawHandle as _, FromRawHandle};
+        use windows_sys::Wdk::Storage::FileSystem::{
+            FILE_DISPOSITION_DELETE, FILE_DISPOSITION_POSIX_SEMANTICS,
+        };
+        use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, DELETE, FILE_DISPOSITION_INFO_EX, FILE_FLAGS_AND_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfoEx,
+            OPEN_EXISTING, SetFileInformationByHandle,
+        };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: CreateFileW reads the NUL-terminated UTF-16 buffer for
+        // the call duration only; the returned handle is either
+        // INVALID_HANDLE_VALUE (checked immediately) or adopted and closed
+        // by the OwnedHandle below.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                DELETE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0 as FILE_FLAGS_AND_ATTRIBUTES,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the handle came from CreateFileW above and is owned for
+        // this scope; the OwnedHandle closes it on drop.
+        let owned = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) };
+        let info = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS,
+        };
+        // SAFETY: info is a plain struct of the documented size; POSIX
+        // disposition removes the name immediately even while other
+        // handles (the held stage handle) keep the inode alive.
+        let disposed = unsafe {
+            SetFileInformationByHandle(
+                owned.as_raw_handle(),
+                FileDispositionInfoEx,
+                std::ptr::from_ref(&info).cast::<std::ffi::c_void>(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+            )
+        };
+        if disposed == 0 {
+            // SAFETY: GetLastError is read immediately after the failure.
+            let code = unsafe { GetLastError() };
+            return Err(std::io::Error::from_raw_os_error(code as i32));
+        }
+        Ok(())
     }
 
     #[test]
@@ -757,10 +900,11 @@ mod tests {
     fn failed_staged_write_never_exposes_a_final_file_and_cleans_the_stage() {
         let exchange = private_exchange();
         // Seed a REAL staging entry in the root, including partial content,
-        // then drive the publication path with a read-only descriptor to that
-        // same entry: the staged write fails at the OS level (EBADF) before
-        // completion, and the publication must remove the staging entry and
-        // never expose anything under a final name.
+        // then drive the publication path with a write-less descriptor to
+        // that same entry: the staged write fails at the OS level (EBADF on
+        // Unix, access denied on Windows) before completion, and the
+        // publication must remove the staging entry and never expose
+        // anything under a final name.
         let stage = exchange.create_stage_file().expect("real stage");
 
         {
@@ -769,7 +913,8 @@ mod tests {
             file.sync_all().expect("sync partial");
         }
         // Release the writable descriptor, then reopen the same entry
-        // read-only so the staged write inside the publication path fails.
+        // without write access so the staged write inside the publication
+        // path fails.
         let StagedFile { name, file } = stage;
         drop(file);
         let stage_path = exchange.root().join(&name);
@@ -777,10 +922,24 @@ mod tests {
             stage_path.is_file(),
             "the staging entry must exist before the failed write"
         );
-        let readonly = std::fs::File::open(&stage_path).expect("open staging entry read-only");
+        #[cfg(windows)]
+        let replacement = {
+            // On Windows the failure cleanup deletes the staged file by
+            // handle, so the replacement handle must still carry DELETE
+            // access; it omits write access instead, which is what makes
+            // the staged write fail at the OS level.
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::DELETE;
+            std::fs::OpenOptions::new()
+                .access_mode(DELETE)
+                .open(&stage_path)
+                .expect("open staging entry without write access")
+        };
+        #[cfg(not(windows))]
+        let replacement = std::fs::File::open(&stage_path).expect("open staging entry read-only");
         let stage = StagedFile {
             name,
-            file: readonly,
+            file: replacement,
         };
 
         let result = exchange.publish_staged(stage, "doc", ".json", b"content", &random_hex);
