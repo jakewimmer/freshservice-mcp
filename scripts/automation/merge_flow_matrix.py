@@ -63,6 +63,22 @@ def run() -> int:
     check("toml bumped to 0.1.1", 'version = "0.1.1"' in toml, toml[:120])
     check("lock own block bumped", 'name = "synthetic-mcp"\nversion = "0.1.1"' in lock, lock[:200])
     check("dependency version untouched in lock", 'name = "serde"\nversion = "1.0.215"' in lock, lock[:300])
+    # Exact bump texts: the bump is exactly the version-only substitution on
+    # top of the merged dependency-update tree.
+    expected_toml = fg.CARGO_TOML_MINOR_BUMP.replace('version = "0.1.0"', 'version = "0.1.1"')
+    expected_lock = fg.CARGO_LOCK_MINOR_BUMP.replace(
+        'name = "synthetic-mcp"\nversion = "0.1.0"', 'name = "synthetic-mcp"\nversion = "0.1.1"'
+    )
+    check("bumped toml is exactly the version substitution", toml == expected_toml, toml[:200])
+    check("bumped lock is exactly the version substitution", lock == expected_lock, lock[:300])
+    # Zero and multiple own-block payloads are refused by construction.
+    try:
+        merge_flow.bump_payloads(fg.CARGO_TOML_MAIN, fg.CARGO_LOCK_MAIN.replace(
+            'name = "synthetic-mcp"\nversion = "0.1.0"\n', ""
+        ))
+        failures.append("zero own lock blocks: expected FlowError")
+    except merge_flow.FlowError as error:
+        check("zero own lock blocks refused", "1" in str(error), str(error))
     # Journal order: approval before merge; CI dispatch before bump merge.
     paths = [(entry["method"], entry["path"]) for entry in fake.journal]
     review_index = paths.index(("POST", "/repos/synthetic-owner/synthetic-mcp/pulls/1/reviews"))
@@ -173,12 +189,14 @@ def run() -> int:
                         pr_number=number_f, head_sha=head_f)
     check("first run cleaned up", fake_f.refs_deleted != [])
     # A duplicate delivery after completion finds no open bump PR and no
-    # open dependency PR; the flow must not create anything new.
-    before_prs = dict(fake_f.pulls)
+    # open dependency PR; the flow must not create anything new. The full
+    # mutating journal must not grow by a single entry.
+    writes_before = journal_writes(fake_f)
     steps = merge_flow.run_flow(api_for(fake_f), registry_for(fake_f), tag_lookup_for(fake_f),
                                 pr_number=number_f, head_sha=head_f)
-    check("duplicate delivery performs no writes", fake_f.pulls == before_prs,
-          str(set(fake_f.pulls) ^ set(before_prs)))
+    check("duplicate delivery performs no writes",
+          journal_writes(fake_f) == writes_before,
+          str([entry for entry in journal_writes(fake_f) if entry not in writes_before]))
     check("duplicate delivery reports ineligibility", "not eligible" in steps.get("reason", ""), str(steps))
 
     # -- lock/manifest mismatch payload is rejected pre-merge -----------------

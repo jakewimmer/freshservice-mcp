@@ -322,6 +322,26 @@ def run() -> int:
     verdict = decide(fake_multi, number_multi)
     check("multi-dependency update eligible", verdict.eligible, str(verdict))
 
+    # A version bump that smuggles in a feature/optional change on the same
+    # line is a non-version change and is rejected before any write.
+    fake_smuggled = fg.FakeGitHub()
+    fake_smuggled.seed_repo("synthetic-owner", "synthetic-mcp")
+    fake_smuggled.branches["main"] = fg._hex_sha(1)
+    fake_smuggled.seed_contents("main", "Cargo.toml", fg.CARGO_TOML_MAIN)
+    fake_smuggled.seed_contents("main", "Cargo.lock", fg.CARGO_LOCK_MAIN)
+    fake_smuggled.seed_registry("tokio", "1.41.0")
+    number_smuggled = fake_smuggled.seed_pull(
+        files=[
+            {"filename": "Cargo.toml", "status": "modified", "patch":
+             '@@ -8 +8 @@\n-tokio = { version = "=1.40.0", features = ["full"] }'
+             '\n+tokio = { version = "=1.41.0", features = ["rt"] }'},
+            {"filename": "Cargo.lock", "status": "modified", "patch":
+             '@@ -12 +12 @@\n-version = "1.40.0"\n+version = "1.41.0"'},
+        ],
+    )
+    fake_smuggled.seed_check_runs(fake_smuggled.pulls[number_smuggled]["head"]["sha"], REQUIRED_JOBS)
+    expect_reject("non-version manifest change", failures, fake_smuggled, number_smuggled, "changes more than its version")
+
     # Mixed file set.
     fake_mixed = fg.FakeGitHub()
     fake_mixed.seed_repo("synthetic-owner", "synthetic-mcp")

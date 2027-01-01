@@ -129,6 +129,9 @@ def classify_cargo(
             raise Rejected("the package's own version line was added or removed")
 
     # Dependency declarations: parse every changed pair from the manifest.
+    # A manifest line may change ONLY its version value: any other edit
+    # (features, optional, rename, reformat) is a non-attributable change
+    # and is rejected.
     changed: dict[str, tuple[str, str]] = {}
     for before, after in _patch_changed_pairs(toml_patch):
         old_dep = DEP_LINE.match(before.strip()) or DEP_TABLE_LINE.match(before.strip())
@@ -137,6 +140,11 @@ def classify_cargo(
             raise Rejected(f"unrecognized manifest change: {before!r} -> {after!r}")
         if old_dep.group("name") != new_dep.group("name"):
             raise Rejected(f"dependency renamed: {before!r} -> {after!r}")
+        if before.replace(old_dep.group("version"), new_dep.group("version"), 1) != after:
+            raise Rejected(
+                f"manifest line for {old_dep.group('name')} changes more than "
+                f"its version: {before!r} -> {after!r}"
+            )
         name = old_dep.group("name")
         if name in changed:
             raise Rejected(f"dependency {name} changed more than once")
