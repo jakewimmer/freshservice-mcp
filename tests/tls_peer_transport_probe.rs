@@ -92,43 +92,11 @@ async fn raw_rustls_handshake_reaches_the_tls_peer() {
 }
 
 #[tokio::test]
-async fn reqwest_with_added_root_reaches_the_tls_peer() {
-    let (ca_der, leaf_key, leaf_cert) = generate_chain(HOST);
-    let (peer, task) = spawn_tls_peer(&ca_der, leaf_key, leaf_cert, ok_response()).await;
-    let url: reqwest::Url = format!("https://{HOST}/probe").parse().expect("url");
-    let client = client_builder()
-        .resolve_to_addrs(HOST, &[peer.addr])
-        .add_root_certificate(reqwest::Certificate::from_der(ca_der.as_ref()).expect("certificate"))
-        .build()
-        .expect("client builds");
-    let response = client.get(url).send().await;
-    match response {
-        Ok(response) => {
-            let status = response.status();
-            let _ = response.text().await;
-            assert_eq!(status.as_u16(), 200, "the peer must answer the probe");
-            assert_eq!(peer.requests().len(), 1);
-        }
-        Err(error) => {
-            // The full source chain names the failing layer exactly.
-            let mut chain = format!("{error}");
-            let mut source = std::error::Error::source(&error);
-            while let Some(cause) = source {
-                chain.push_str(&format!(" <- {cause}"));
-                source = cause.source();
-            }
-            panic!(
-                "reqwest with add_root_certificate failed: {chain}; peer errors: {:?}; requests: {:?}",
-                peer.errors(),
-                peer.requests()
-            );
-        }
-    }
-    task.abort();
-}
-
-#[tokio::test]
 async fn reqwest_with_tls_certs_only_reaches_the_tls_peer() {
+    // tls_certs_only is what the fetch_storage and portal-discovery test
+    // seams use for a supplied root: on Windows the platform verifier
+    // delegates chain validation to the OS certificate store, which cannot
+    // verify an in-memory root, so a test root must replace the store.
     let (ca_der, leaf_key, leaf_cert) = generate_chain(HOST);
     let (peer, task) = spawn_tls_peer(&ca_der, leaf_key, leaf_cert, ok_response()).await;
     let url: reqwest::Url = format!("https://{HOST}/probe").parse().expect("url");

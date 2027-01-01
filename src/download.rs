@@ -355,8 +355,13 @@ pub async fn fetch_storage(
     // uses exactly these addresses and never re-resolves.
     builder = builder.resolve_to_addrs(url.host(), pinned);
     if let Some(root) = extra_root_der {
+        // tls_certs_only, not add_root_certificate: the platform verifier
+        // delegates chain validation to the OS store on Windows, where an
+        // in-memory root cannot be verified ("the signature of the
+        // certificate cannot be verified"). A supplied test root must
+        // replace the root store, which is only ever a loopback fixture.
         let cert = reqwest::Certificate::from_der(root).map_err(|_| Error::ClientInit)?;
-        builder = builder.add_root_certificate(cert);
+        builder = builder.tls_certs_only(vec![cert]);
     }
     let client = builder.build().map_err(|_| Error::ClientInit)?;
     let future = async {

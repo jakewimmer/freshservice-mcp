@@ -116,8 +116,11 @@ async fn request_login_redirect(
     let mut builder = crate::http::client_builder();
     builder = builder.resolve_to_addrs(host, pinned);
     if let Some(root) = extra_root_der {
+        // tls_certs_only, not add_root_certificate: see fetch_storage — the
+        // Windows platform verifier cannot validate an in-memory root, so a
+        // supplied test root replaces the store outright.
         let cert = reqwest::Certificate::from_der(root).map_err(|_| Error::ClientInit)?;
-        builder = builder.add_root_certificate(cert);
+        builder = builder.tls_certs_only(vec![cert]);
     }
     let client = builder.build().map_err(|_| Error::ClientInit)?;
     // Anonymous: no authorization header, no cookies, no query, no redirects,
