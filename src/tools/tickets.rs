@@ -16,9 +16,7 @@ use serde_json::Value;
 
 use crate::error::Error;
 use crate::limits::MAX_ID;
-use crate::tools::projection::{
-    compact_conversation, compact_ticket, detail_ticket, pagination, strip_signed_links,
-};
+use crate::tools::projection::{compact_conversation, compact_ticket, detail_ticket, pagination};
 use crate::tools::{ToolContext, ToolDef, parse_args, schema_of, validate_page_params};
 
 /// Documented `include` values accepted on the view-ticket endpoint.
@@ -359,7 +357,7 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
             let projected: Vec<Value> = tickets
                 .iter()
                 .filter_map(Value::as_object)
-                .map(compact_ticket)
+                .map(|record| compact_ticket(record, ctx.secrets))
                 .collect();
             Ok(serde_json::json!({
                 "tickets": projected,
@@ -387,7 +385,7 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
                 })?;
             let include_description = params.include_description.unwrap_or(false);
             Ok(serde_json::json!({
-                "ticket": detail_ticket(ticket, include_description),
+                "ticket": detail_ticket(ticket, include_description, ctx.secrets),
             }))
         }
         "filter" => {
@@ -417,7 +415,7 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
             let projected: Vec<Value> = tickets
                 .iter()
                 .filter_map(Value::as_object)
-                .map(compact_ticket)
+                .map(|record| compact_ticket(record, ctx.secrets))
                 .collect();
             Ok(serde_json::json!({
                 "tickets": projected,
@@ -480,7 +478,7 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
             let projected: Vec<Value> = conversations
                 .iter()
                 .filter_map(Value::as_object)
-                .map(|record| compact_conversation(record, include_body_html))
+                .map(|record| compact_conversation(record, include_body_html, ctx.secrets))
                 .collect();
             Ok(serde_json::json!({
                 "conversations": projected,
@@ -524,7 +522,7 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
                 .iter()
                 .map(|item| {
                     let mut clean = item.clone();
-                    strip_signed_links(&mut clean);
+                    crate::sanitize::value(&mut clean, ctx.secrets);
                     clean
                 })
                 .collect();
@@ -927,9 +925,13 @@ mod tests {
         let exchange = Box::leak(Box::new(
             crate::exchange::Exchange::open_private().expect("exchange"),
         ));
+        let secrets = Box::leak(Box::new(crate::sanitize::Secrets::from_api_key(
+            "synthetic-key",
+        )));
         ToolContext {
             client,
             exchange,
+            secrets,
             workspace,
             budget: 1_000,
             storage_pinned: None,

@@ -97,6 +97,7 @@ impl FreshserviceServer {
         let ctx = tools::ToolContext {
             client: &self.client,
             exchange: &self.exchange,
+            secrets: self.client.secrets(),
             workspace: self.workspace,
             budget: self.response_budget,
             storage_pinned: self.storage_pinned.clone(),
@@ -113,21 +114,28 @@ impl FreshserviceServer {
             .map(|def| !def.read_only)
             .unwrap_or(false);
         let finalized = match outcome {
-            Ok(value) => if is_mutation {
-                crate::result_budget::finalize_write(
-                    value,
-                    self.response_budget,
-                    &self.exchange,
-                    "The requested change completed successfully.",
-                )
-            } else {
-                crate::result_budget::finalize_read(value, self.response_budget, &self.exchange)
+            Ok(mut value) => {
+                // Central choke point: every successful tool output is
+                // sanitized before it is measured or persisted, so fitted
+                // results, receipts, and spill files all carry the same
+                // redactions the handlers already applied.
+                crate::sanitize::value(&mut value, self.client.secrets());
+                if is_mutation {
+                    crate::result_budget::finalize_write(
+                        value,
+                        self.response_budget,
+                        &self.exchange,
+                        "The requested change completed successfully.",
+                    )
+                } else {
+                    crate::result_budget::finalize_read(value, self.response_budget, &self.exchange)
+                }
+                .map(|finalized| match finalized {
+                    crate::result_budget::Finalized::Fit(result)
+                    | crate::result_budget::Finalized::Spilled(result)
+                    | crate::result_budget::Finalized::WriteWithheld(result) => result,
+                })
             }
-            .map(|finalized| match finalized {
-                crate::result_budget::Finalized::Fit(result)
-                | crate::result_budget::Finalized::Spilled(result)
-                | crate::result_budget::Finalized::WriteWithheld(result) => result,
-            }),
             Err(error) => Err(error),
         };
         match finalized {

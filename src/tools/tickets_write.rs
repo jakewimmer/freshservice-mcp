@@ -387,7 +387,7 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                     Some(&Value::Object(body)),
                 )
                 .await;
-            receipt::single_receipt("create ticket", response, ctx.budget)
+            receipt::single_receipt("create ticket", response, ctx.budget, ctx.secrets)
         }
         "update" => {
             let ticket_id = params
@@ -411,7 +411,7 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                     Some(&Value::Object(fields)),
                 )
                 .await;
-            receipt::single_receipt("update ticket", response, ctx.budget)
+            receipt::single_receipt("update ticket", response, ctx.budget, ctx.secrets)
         }
         "batch_update" => {
             let items = params.tickets.unwrap_or_default();
@@ -450,7 +450,7 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                                 Some(&fields),
                             )
                             .await?;
-                        Ok(receipt::classify_response(api))
+                        Ok(receipt::classify_response(api, ctx.secrets))
                     }
                 },
             )
@@ -476,7 +476,7 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                     Some(&items),
                 )
                 .await;
-            receipt::single_receipt("add requested items", response, ctx.budget)
+            receipt::single_receipt("add requested items", response, ctx.budget, ctx.secrets)
         }
         "update_requested_item" => {
             let ticket_id = params
@@ -507,7 +507,7 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                     Some(&fields),
                 )
                 .await;
-            receipt::single_receipt("update requested item", response, ctx.budget)
+            receipt::single_receipt("update requested item", response, ctx.budget, ctx.secrets)
         }
         other => Err(Error::InvalidParameter {
             name: "action",
@@ -530,7 +530,7 @@ async fn ticket_delete(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Resul
             None,
         )
         .await;
-    receipt::single_receipt("delete ticket", response, ctx.budget)
+    receipt::single_receipt("delete ticket", response, ctx.budget, ctx.secrets)
 }
 
 /// Build the multipart form for a note or reply.
@@ -604,7 +604,7 @@ async fn ticket_note(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
             .client
             .send_multipart(&segments, &[], note_form(&bodies[0], &attachments, true))
             .await;
-        return receipt::single_receipt("add note", response, ctx.budget);
+        return receipt::single_receipt("add note", response, ctx.budget, ctx.secrets);
     }
     let ids: Vec<u64> = vec![params.ticket_id; bodies.len()];
     let continue_on_error = params.continue_on_error.unwrap_or(true);
@@ -616,7 +616,7 @@ async fn ticket_note(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
                 .client
                 .send_multipart(&segments, &[], note_form(&body, &attachments, true))
                 .await?;
-            Ok(receipt::classify_response(api))
+            Ok(receipt::classify_response(api, ctx.secrets))
         }
     })
     .await?;
@@ -727,7 +727,7 @@ async fn ticket_note_delete(
             None,
         )
         .await;
-    receipt::single_receipt("delete note", response, ctx.budget)
+    receipt::single_receipt("delete note", response, ctx.budget, ctx.secrets)
 }
 
 async fn ticket_reply(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
@@ -748,7 +748,7 @@ async fn ticket_reply(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
             note_form(&params.body, &attachments, false),
         )
         .await;
-    receipt::single_receipt("send reply", response, ctx.budget)
+    receipt::single_receipt("send reply", response, ctx.budget, ctx.secrets)
 }
 
 async fn ticket_task_write(
@@ -769,7 +769,7 @@ async fn ticket_task_write(
                     Some(&Value::Object(fields)),
                 )
                 .await;
-            receipt::single_receipt("create task", response, ctx.budget)
+            receipt::single_receipt("create task", response, ctx.budget, ctx.secrets)
         }
         "update" => {
             let task_id = params
@@ -790,7 +790,7 @@ async fn ticket_task_write(
                     Some(&Value::Object(fields)),
                 )
                 .await;
-            receipt::single_receipt("update task", response, ctx.budget)
+            receipt::single_receipt("update task", response, ctx.budget, ctx.secrets)
         }
         other => Err(Error::InvalidParameter {
             name: "action",
@@ -820,5 +820,5 @@ async fn ticket_task_delete(
             None,
         )
         .await;
-    receipt::single_receipt("delete task", response, ctx.budget)
+    receipt::single_receipt("delete task", response, ctx.budget, ctx.secrets)
 }

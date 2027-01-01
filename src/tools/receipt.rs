@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use crate::error::{Error, FieldError, sanitize_text};
 use crate::http::ApiResponse;
 use crate::limits::{MAX_BATCH_ITEMS, MAX_SANITIZED_TEXT};
+use crate::sanitize::Secrets;
 
 /// Guidance attached to every unknown outcome: the mutation may already have
 /// been applied, so the caller must reconcile before retrying.
@@ -63,10 +64,10 @@ pub struct BatchReceipt {
 /// transport reports them as errors. A received 2xx is definitive even when
 /// the body was malformed, oversized, or stalled. 408 and 5xx may have been
 /// applied upstream before failing, so they classify as unknown.
-pub fn classify_response(api: ApiResponse) -> Outcome {
+pub fn classify_response(api: ApiResponse, secrets: &Secrets) -> Outcome {
     if api.status < 300 {
         let data = api.value.map(|mut value| {
-            crate::tools::projection::strip_signed_links(&mut value);
+            crate::sanitize::value(&mut value, secrets);
             value
         });
         return Outcome::Success {
@@ -123,9 +124,10 @@ pub fn single_receipt(
     operation: &str,
     result: Result<ApiResponse, Error>,
     budget: usize,
+    secrets: &Secrets,
 ) -> Result<Value, Error> {
     let outcome = match result {
-        Ok(api) => classify_response(api),
+        Ok(api) => classify_response(api, secrets),
         Err(error) => match error_outcome(&error) {
             Some(outcome) => outcome,
             None => return Err(error),
@@ -443,6 +445,10 @@ mod tests {
     use super::*;
     use crate::error::RateLimitInfo;
 
+    fn secrets() -> Secrets {
+        Secrets::from_api_key("synthetic-key")
+    }
+
     fn api_response(status: u16, value: Option<Value>) -> ApiResponse {
         ApiResponse {
             status,
@@ -461,7 +467,7 @@ mod tests {
                 "cloud_files": [{"url": "https://cloud/x"}],
             }
         });
-        let outcome = classify_response(api_response(201, Some(value)));
+        let outcome = classify_response(api_response(201, Some(value)), &secrets());
         match outcome {
             Outcome::Success {
                 status,
@@ -487,7 +493,7 @@ mod tests {
         let mut response = api_response(204, None);
         response.data_unavailable = None;
         assert!(matches!(
-            classify_response(response),
+            classify_response(response, &secrets()),
             Outcome::Success {
                 data: None,
                 data_unavailable: None,
@@ -496,7 +502,7 @@ mod tests {
         ));
         let mut response = api_response(200, None);
         response.data_unavailable = Some("the response body did not parse as JSON");
-        match classify_response(response) {
+        match classify_response(response, &secrets()) {
             Outcome::Success {
                 data_unavailable, ..
             } => assert_eq!(
@@ -514,7 +520,7 @@ mod tests {
             "errors": [{"field": "status", "message": "is invalid", "code": "invalid_value"}],
         });
         for status in [400, 404, 409, 422] {
-            let outcome = classify_response(api_response(status, Some(body.clone())));
+            let outcome = classify_response(api_response(status, Some(body.clone())), &secrets());
             match outcome {
                 Outcome::Rejected { status: s, details } => {
                     assert_eq!(s, status);
@@ -534,7 +540,7 @@ mod tests {
             used: None,
             retry_after: Some("30".to_owned()),
         });
-        match classify_response(response) {
+        match classify_response(response, &secrets()) {
             Outcome::Unknown {
                 reason,
                 retry_after,
@@ -550,7 +556,7 @@ mod tests {
             }
             other => panic!("expected unknown, got {other:?}"),
         }
-        let outcome = classify_response(api_response(408, None));
+        let outcome = classify_response(api_response(408, None), &secrets());
         match outcome {
             Outcome::Unknown {
                 reason,
@@ -611,6 +617,7 @@ mod tests {
             "create ticket",
             Ok(response),
             crate::limits::DEFAULT_RESPONSE_BUDGET,
+            &secrets(),
         )
         .expect("receipt");
         assert_eq!(receipt["operation"], Value::from("create ticket"));
@@ -623,7 +630,8 @@ mod tests {
     fn single_receipt_omits_data_whole_when_over_budget() {
         let big = serde_json::json!({"ticket": {"description": "x".repeat(50_000)}});
         let response = api_response(201, Some(big));
-        let receipt = single_receipt("create ticket", Ok(response), 2_000).expect("receipt");
+        let receipt =
+            single_receipt("create ticket", Ok(response), 2_000, &secrets()).expect("receipt");
         assert_eq!(receipt["outcome"], Value::from("success"));
         assert_eq!(receipt["status"], Value::from(201));
         assert!(
@@ -638,7 +646,8 @@ mod tests {
             "errors": [{"field": "status", "message": "is invalid"}],
         });
         let response = api_response(400, Some(body));
-        let receipt = single_receipt("update ticket", Ok(response), 100_000).expect("receipt");
+        let receipt =
+            single_receipt("update ticket", Ok(response), 100_000, &secrets()).expect("receipt");
         assert_eq!(receipt["outcome"], Value::from("rejected"));
         assert_eq!(receipt["status"], Value::from(400));
         let details = receipt["details"].as_array().expect("details");
@@ -651,6 +660,7 @@ mod tests {
             "delete ticket",
             Err(Error::Connect),
             crate::limits::DEFAULT_RESPONSE_BUDGET,
+            &secrets(),
         )
         .expect("an uncertain dispatch is a receipt, not an error");
         assert_eq!(receipt["outcome"], Value::from("unknown"));
@@ -666,7 +676,7 @@ mod tests {
             Error::Forbidden,
             Error::RateLimited { info: None },
         ] {
-            let error = single_receipt("create ticket", Err(stop.clone()), 100_000)
+            let error = single_receipt("create ticket", Err(stop.clone()), 100_000, &secrets())
                 .expect_err("stop-conditions stay errors");
             assert_eq!(error, stop);
         }

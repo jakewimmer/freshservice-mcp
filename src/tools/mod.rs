@@ -31,6 +31,10 @@ use crate::http::TenantClient;
 pub struct ToolContext<'a> {
     pub client: &'a TenantClient,
     pub exchange: &'a Exchange,
+    /// Secret material (API key and precomputed Basic header value) every
+    /// tool handler passes to [`crate::sanitize::value`] before returning a
+    /// response. Supplied by the server layer; never logged or echoed.
+    pub secrets: &'a crate::sanitize::Secrets,
     /// Default workspace applied only to domain calls that support one when
     /// the call does not name a workspace itself.
     pub workspace: Option<u32>,

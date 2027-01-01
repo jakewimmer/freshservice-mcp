@@ -115,7 +115,7 @@ async fn catalog_order(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Resul
             Some(&Value::Object(request)),
         )
         .await;
-    crate::tools::receipt::single_receipt("place catalog order", response, ctx.budget)
+    crate::tools::receipt::single_receipt("place catalog order", response, ctx.budget, ctx.secrets)
 }
 
 fn check_id(name: &'static str, value: u64) -> Result<u64, Error> {

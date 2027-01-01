@@ -11,8 +11,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method, RequestBuilder, Response, Url};
@@ -63,6 +61,7 @@ pub struct TenantClient {
     http: Client,
     api_base: Url,
     auth_header: HeaderValue,
+    secrets: crate::sanitize::Secrets,
     deadline: Duration,
     json_limit: usize,
     transfers: Arc<Semaphore>,
@@ -99,6 +98,13 @@ impl TenantClient {
         &self.api_base
     }
 
+    /// The secret material this client was built with (API key and the
+    /// precomputed Basic header value), for output sanitization. Never
+    /// logged or echoed by this module.
+    pub(crate) fn secrets(&self) -> &crate::sanitize::Secrets {
+        &self.secrets
+    }
+
     fn build(
         api_base: Url,
         api_key: &str,
@@ -107,15 +113,17 @@ impl TenantClient {
     ) -> Result<Self, Error> {
         let http = client_builder().build().map_err(|_| Error::ClientInit)?;
         // Basic auth with the API key as username and a fixed "X" password,
-        // per the Freshservice v2 scheme. Precomputed once and attached per
-        // request; never logged or echoed.
-        let credentials = format!("{api_key}:X");
-        let auth_header = HeaderValue::from_str(&format!("Basic {}", B64.encode(credentials)))
-            .map_err(|_| Error::ClientInit)?;
+        // per the Freshservice v2 scheme, precomputed once by the
+        // sanitization module (the single construction site) and attached
+        // per request; never logged or echoed.
+        let secrets = crate::sanitize::Secrets::from_api_key(api_key);
+        let auth_header =
+            HeaderValue::from_str(secrets.basic_header()).map_err(|_| Error::ClientInit)?;
         Ok(Self {
             http,
             api_base,
             auth_header,
+            secrets,
             deadline,
             json_limit,
             transfers: Arc::new(Semaphore::new(crate::limits::MAX_CONCURRENT_TRANSFERS)),
@@ -660,16 +668,18 @@ pub fn validation_details(body: Option<&Value>) -> Vec<FieldError> {
 
 /// Sanitize one untrusted upstream text fragment for display: redact any
 /// whitespace-delimited token that carries a URL scheme (signed links,
-/// credential-bearing URLs), then bound the length without splitting
-/// multibyte characters.
+/// credential-bearing URLs), redact marker-bearing URLs that are
+/// percent-encoded or embedded inside a token (HTML fragments carry no
+/// scheme-delimited whitespace token), then bound the length without
+/// splitting multibyte characters.
 pub fn sanitize_untrusted(raw: &str) -> String {
     let without_links = raw
         .split_ascii_whitespace()
         .map(|token| {
             if token.contains("://") {
-                "[redacted-url]"
+                crate::sanitize::REDACTED_URL.to_owned()
             } else {
-                token
+                crate::sanitize::redact_signed_urls(token)
             }
         })
         .collect::<Vec<_>>()
@@ -681,6 +691,8 @@ pub fn sanitize_untrusted(raw: &str) -> String {
 mod tests {
     use super::*;
     use crate::limits::MAX_PATH_SEGMENT_LEN;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
 
     fn test_client() -> TenantClient {
         let base: Url = "http://127.0.0.1:1/api/v2"

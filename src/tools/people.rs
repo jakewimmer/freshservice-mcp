@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::Error;
-use crate::tools::projection::strip_signed_links;
+use crate::sanitize;
 use crate::tools::{ToolContext, ToolDef, parse_args, schema_of, validate_page_params};
 
 pub fn tool_defs() -> Vec<ToolDef> {
@@ -369,7 +369,7 @@ async fn group_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<V
                 .get_json(&segment_refs, &query, "group list")
                 .await?;
             let mut clean = value.clone();
-            strip_signed_links(&mut clean);
+            sanitize::value(&mut clean, ctx.secrets);
             Ok(clean)
         }
         "get" => {

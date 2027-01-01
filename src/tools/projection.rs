@@ -4,9 +4,14 @@
 //!
 //! Attachment metadata is kept (id, name, size, content type) but signed
 //! storage URLs are stripped: downloads are resolved by ID through verified
-//! metadata, and signed links are never echoed into results.
+//! metadata, and signed links are never echoed into results. Every
+//! projection routes its output through [`crate::sanitize::value`] with the
+//! caller's [`crate::sanitize::Secrets`], so projected reads carry the same
+//! redactions as every other output.
 
 use serde_json::{Map, Value};
+
+use crate::sanitize::Secrets;
 
 /// Documented standard ticket status values (custom tenant statuses have
 /// their own numeric IDs and are passed through without a name).
@@ -33,31 +38,11 @@ pub fn priority_name(priority: i64) -> Option<&'static str> {
     }
 }
 
-/// Remove every `attachment_url` key and drop `cloud_files` collections from
-/// a value tree, keeping all other tenant data intact.
-pub fn strip_signed_links(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            map.remove("attachment_url");
-            map.remove("cloud_files");
-            for (_, child) in map.iter_mut() {
-                strip_signed_links(child);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                strip_signed_links(item);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Project an upstream ticket list record to its compact triage shape.
 ///
 /// Bodies (description HTML/text) are never fetched per list item; the
 /// projection simply does not carry them.
-pub fn compact_ticket(record: &Map<String, Value>) -> Value {
+pub fn compact_ticket(record: &Map<String, Value>, secrets: &Secrets) -> Value {
     let mut out = Map::new();
     let keys = [
         "id",
@@ -92,31 +77,40 @@ pub fn compact_ticket(record: &Map<String, Value>) -> Value {
     {
         out.insert("priority_name".to_owned(), Value::from(name));
     }
-    // Attachment metadata when the upstream list supplied it; URLs stripped.
+    // Attachment metadata when the upstream list supplied it; the whole
+    // projection is sanitized so signed links never survive.
     if let Some(attachments) = record.get("attachments") {
-        let mut metadata = attachments.clone();
-        strip_signed_links(&mut metadata);
-        out.insert("attachments".to_owned(), metadata);
+        out.insert("attachments".to_owned(), attachments.clone());
     }
-    Value::Object(out)
+    let mut value = Value::Object(out);
+    crate::sanitize::value(&mut value, secrets);
+    value
 }
 
 /// Project a full ticket record for detail views: everything upstream
 /// returned, minus description bodies unless opted in, minus signed links.
-pub fn detail_ticket(record: &Map<String, Value>, include_description: bool) -> Value {
+pub fn detail_ticket(
+    record: &Map<String, Value>,
+    include_description: bool,
+    secrets: &Secrets,
+) -> Value {
     let mut out = record.clone();
     if !include_description {
         out.remove("description");
         out.remove("description_text");
     }
     let mut value = Value::Object(out);
-    strip_signed_links(&mut value);
+    crate::sanitize::value(&mut value, secrets);
     value
 }
 
 /// Project a conversation record: plain-text body by default, HTML only when
 /// explicitly requested; attachment metadata without signed links.
-pub fn compact_conversation(record: &Map<String, Value>, include_body_html: bool) -> Value {
+pub fn compact_conversation(
+    record: &Map<String, Value>,
+    include_body_html: bool,
+    secrets: &Secrets,
+) -> Value {
     let mut out = Map::new();
     for key in [
         "id",
@@ -138,9 +132,7 @@ pub fn compact_conversation(record: &Map<String, Value>, include_body_html: bool
         }
     }
     if let Some(attachments) = record.get("attachments") {
-        let mut metadata = attachments.clone();
-        strip_signed_links(&mut metadata);
-        out.insert("attachments".to_owned(), metadata);
+        out.insert("attachments".to_owned(), attachments.clone());
     }
     // Plain text by default; the HTML body only on explicit request.
     if include_body_html {
@@ -152,7 +144,9 @@ pub fn compact_conversation(record: &Map<String, Value>, include_body_html: bool
     } else if let Some(body_text) = record.get("body_text") {
         out.insert("body_text".to_owned(), body_text.clone());
     }
-    Value::Object(out)
+    let mut value = Value::Object(out);
+    crate::sanitize::value(&mut value, secrets);
+    value
 }
 
 /// Pagination context appended to list outputs. Freshservice v2 returns bare
@@ -178,6 +172,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn secrets() -> Secrets {
+        Secrets::from_api_key("synthetic-key")
+    }
+
     #[test]
     fn compact_ticket_carries_triage_fields_and_names() {
         let record = json!({
@@ -195,7 +193,7 @@ mod tests {
         .as_object()
         .expect("object")
         .clone();
-        let compact = compact_ticket(&record);
+        let compact = compact_ticket(&record, &secrets());
         assert_eq!(compact["id"], json!(7));
         assert_eq!(compact["status_name"], json!("Open"));
         assert_eq!(compact["priority_name"], json!("Urgent"));
@@ -208,37 +206,46 @@ mod tests {
     #[test]
     fn unknown_statuses_pass_through_without_names() {
         let record = json!({"id": 1, "status": 42}).as_object().unwrap().clone();
-        let compact = compact_ticket(&record);
+        let compact = compact_ticket(&record, &secrets());
         assert_eq!(compact["status"], json!(42));
         assert!(compact.get("status_name").is_none());
     }
 
     #[test]
-    fn signed_links_are_stripped_wherever_they_appear() {
-        let mut value = json!({
-            "ticket": {
-                "attachments": [
-                    {"id": 1, "name": "a.png", "attachment_url": "https://s3.amazonaws.com/signed?sig=1"},
-                    {"id": 2, "name": "b.png", "attachment_url": "https://s3.amazonaws.com/signed2"},
-                ],
-                "cloud_files": [{"url": "https://dropbox/x"}],
-                "conversation": {"attachments": [{"id": 3, "attachment_url": "https://s3.amazonaws.com/signed3"}]},
-            }
-        });
-        strip_signed_links(&mut value);
-        let attachments = value["ticket"]["attachments"].as_array().unwrap();
+    fn projections_strip_signed_links_and_redact_marker_urls() {
+        // The same upstream fixture flows through the detail projection:
+        // removed fields disappear, marker URLs in surviving string fields
+        // are redacted, and unrelated sibling content survives.
+        let record = json!({
+            "id": 5,
+            "subject": "kept",
+            "attachments": [
+                {"id": 1, "name": "a.png", "attachment_url": "https://s3.amazonaws.com/signed?sig=1"},
+                {"id": 2, "name": "b.png", "attachment_url": "https://s3.amazonaws.com/signed2"}
+            ],
+            "cloud_files": [{"url": "https://dropbox/x"}],
+            "conversation": {"attachments": [{"id": 3, "attachment_url": "https://s3.amazonaws.com/s3"}]},
+            "mirror_url": "https://s3.amazonaws.com/bucket/obj?X-Amz-Signature=abc",
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let detail = detail_ticket(&record, false, &secrets());
+        let attachments = detail["attachments"].as_array().unwrap();
         assert!(
             attachments
                 .iter()
                 .all(|a| a.get("attachment_url").is_none())
         );
         assert_eq!(attachments[0]["name"], json!("a.png"));
-        assert!(value["ticket"].get("cloud_files").is_none());
+        assert!(detail.get("cloud_files").is_none());
         assert!(
-            value["ticket"]["conversation"]["attachments"][0]
+            detail["conversation"]["attachments"][0]
                 .get("attachment_url")
                 .is_none()
         );
+        assert_eq!(detail["mirror_url"], json!("[redacted-url]"));
+        assert_eq!(detail["subject"], json!("kept"));
     }
 
     #[test]
@@ -253,11 +260,11 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
-        let compact = compact_conversation(&record, false);
+        let compact = compact_conversation(&record, false, &secrets());
         assert_eq!(compact["body_text"], json!("html"));
         assert!(compact.get("body").is_none());
         assert!(compact["attachments"][0].get("attachment_url").is_none());
-        let with_html = compact_conversation(&record, true);
+        let with_html = compact_conversation(&record, true, &secrets());
         assert_eq!(with_html["body"], json!("<p>html</p>"));
     }
 

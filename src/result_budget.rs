@@ -1,7 +1,10 @@
 // pattern: Functional Core
 //! Result budgeting: every tool result is measured as the complete compact
 //! UTF-8 serialized MCP `CallToolResult` (text and structured representations
-//! included, JSON-RPC envelope excluded). Reads that exceed the budget are
+//! included, JSON-RPC envelope excluded). Inputs arrive already sanitized:
+//! the server applies [`crate::sanitize::value`] before it measures or
+//! spills, so the measured, persisted, and parsed-back content is always
+//! the sanitized form. Reads that exceed the budget are
 //! saved in full to the exchange directory as sanitized JSON and replaced by
 //! a bounded receipt. Completed mutations never become retryable failures
 //! because of response size: if their oversized response cannot be saved, a

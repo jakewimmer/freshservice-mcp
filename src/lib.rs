@@ -16,5 +16,6 @@ pub mod logging;
 pub mod origin;
 pub mod portal_discovery;
 pub mod result_budget;
+pub mod sanitize;
 pub mod server;
 pub mod tools;

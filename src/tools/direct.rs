@@ -181,11 +181,12 @@ async fn api_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Val
         .map(|pair| (pair.name.clone(), pair.value.clone()))
         .collect::<Vec<_>>();
     let (value, _rate_limit) = ctx.client.get_json(&segments, &query, "resource").await?;
-    // Native JSON, with one safety redaction: signed attachment links and
-    // cloud-file references never appear in results or spill files, whatever
-    // the upstream returned. Structure is otherwise untouched.
+    // Native JSON, with the centralized redactions: signed attachment
+    // links, cloud-file references, marker URLs, and secret material never
+    // appear in results or spill files, whatever the upstream returned.
+    // Structure is otherwise untouched.
     let mut clean = value;
-    crate::tools::projection::strip_signed_links(&mut clean);
+    crate::sanitize::value(&mut clean, ctx.secrets);
     Ok(clean)
 }
 
@@ -229,7 +230,7 @@ async fn api_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Va
         .client
         .send_json(method, &segments, &query, Some(&params.body))
         .await;
-    crate::tools::receipt::single_receipt("api_write", response, ctx.budget)
+    crate::tools::receipt::single_receipt("api_write", response, ctx.budget, ctx.secrets)
 }
 
 async fn api_delete(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
@@ -250,7 +251,7 @@ async fn api_delete(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<V
         .client
         .send_json(reqwest::Method::DELETE, &segments, &query, None)
         .await;
-    crate::tools::receipt::single_receipt("api_delete", response, ctx.budget)
+    crate::tools::receipt::single_receipt("api_delete", response, ctx.budget, ctx.secrets)
 }
 
 #[cfg(test)]
