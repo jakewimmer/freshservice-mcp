@@ -381,11 +381,17 @@ mod tests {
             wire.len(),
             measured - 1
         );
-        let receipt_text = serde_json::to_string(&result).expect("text");
-        // The receipt reports the exchange's own (canonicalized) root: on
-        // Windows the canonical form carries a verbatim prefix that differs
-        // from the joined display path, so assert against the exchange root.
-        assert!(receipt_text.contains(exchange.root().display().to_string().as_str()));
+        // Compare the parsed saved_to VALUE: serialized JSON escapes
+        // backslashes on Windows, so a raw contains() against the root can
+        // never match there. The saved file must sit in the operator root.
+        let receipt: serde_json::Value =
+            serde_json::from_str(&text_of(&result)).expect("receipt parses");
+        let saved_to = receipt["saved_to"].as_str().expect("saved_to is a string");
+        let root = exchange.root().display().to_string();
+        assert!(
+            saved_to.starts_with(&root),
+            "receipt path {saved_to:?} must sit inside the operator root {root:?}"
+        );
     }
 
     #[test]
