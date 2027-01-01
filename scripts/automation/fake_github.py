@@ -177,7 +177,11 @@ class FakeGitHub:
         ]
 
     def seed_registry(self, name: str, version: str, yanked: bool = False) -> None:
-        self.registry[(name, version)] = {"name": name, "vers": version, "yanked": yanked}
+        # The live crates.io API wraps the version object; the fake mirrors
+        # that shape so the client's validation runs offline too.
+        self.registry[(name, version)] = {
+            "version": {"crate": name, "num": version, "yanked": yanked}
+        }
 
     def seed_action_tag(self, owner: str, repo: str, tag: str, sha: str) -> None:
         self.action_tags[(owner, repo, tag)] = sha
@@ -332,7 +336,11 @@ class FakeGitHub:
         pr = self.pulls.get(int(wrap.match.group("number")))
         if pr is None:
             return 404, {"message": "not found"}
-        return 200, pr["files"]
+        files = pr["files"]
+        per_page = int(wrap.query.get("per_page", "30"))
+        page = int(wrap.query.get("page", "1"))
+        start = (page - 1) * per_page
+        return 200, files[start : start + per_page]
 
     def _list_reviews(self, wrap: _Body) -> tuple[int, Any]:
         pr = self.pulls.get(int(wrap.match.group("number")))

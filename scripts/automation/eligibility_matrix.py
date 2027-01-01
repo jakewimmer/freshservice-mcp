@@ -255,6 +255,73 @@ def run() -> int:
     )
     expect_reject("unrelated workflow edit", failures, fake_extra, number_extra, "unrecognized workflow change")
 
+    # An Actions update whose previous reference is a tagged (unpinned) ref
+    # has an unverifiable version delta and is rejected.
+    fake_legacy = fg.FakeGitHub()
+    fake_legacy.seed_repo("synthetic-owner", "synthetic-mcp")
+    fake_legacy.seed_action_tag("actions", "checkout", "v4.2.3", "08c6903cd8c0fde910a37f88322edcfb5dd907a8")
+    number_legacy = fake_legacy.seed_pull(
+        files=[
+            {"filename": ".github/workflows/ci.yml", "status": "modified", "patch":
+             "@@ -3 +3 @@\n-uses: actions/checkout@v4 # v4.2.2"
+             "\n+uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v4.2.3"},
+        ],
+        ecosystem="github_actions",
+    )
+    expect_reject("unpinned old ref", failures, fake_legacy, number_legacy, "not a fully pinned SHA")
+
+    # An Actions update from a full-SHA old ref that jumps a major is
+    # rejected even when the tag resolves.
+    fake_actions_major = fg.FakeGitHub()
+    fake_actions_major.seed_repo("synthetic-owner", "synthetic-mcp")
+    fake_actions_major.seed_action_tag("actions", "checkout", "v5.0.0", "08c6903cd8c0fde910a37f88322edcfb5dd907a8")
+    number_actions_major = fake_actions_major.seed_pull(
+        files=[
+            {"filename": ".github/workflows/ci.yml", "status": "modified", "patch":
+             "@@ -3 +3 @@\n-uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2"
+             "\n+uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0"},
+        ],
+        ecosystem="github_actions",
+    )
+    expect_reject("actions major", failures, fake_actions_major, number_actions_major, "major updates require manual review")
+
+    # A malformed crates.io payload (identity mismatch) fails closed.
+    fake_bad_registry = fg.FakeGitHub()
+    fake_bad_registry.seed_repo("synthetic-owner", "synthetic-mcp")
+    fake_bad_registry.branches["main"] = fg._hex_sha(1)
+    fake_bad_registry.seed_contents("main", "Cargo.toml", fg.CARGO_TOML_MAIN)
+    fake_bad_registry.seed_contents("main", "Cargo.lock", fg.CARGO_LOCK_MAIN)
+    fake_bad_registry.registry[("serde", "1.0.215")] = {"version": {"crate": "other", "num": "1.0.215"}}
+    number_bad_registry = fake_bad_registry.seed_pull()
+    fake_bad_registry.seed_check_runs(fake_bad_registry.pulls[number_bad_registry]["head"]["sha"], REQUIRED_JOBS)
+    try:
+        decide(fake_bad_registry, number_bad_registry)
+        failures.append("malformed registry payload: expected failure")
+    except github_api.ApiError as error:
+        if "identity mismatch" not in str(error):
+            failures.append(f"malformed registry: wrong error {error}")
+
+    # A multi-dependency update attributes every lock move correctly.
+    fake_multi = fg.FakeGitHub()
+    fake_multi.seed_repo("synthetic-owner", "synthetic-mcp")
+    fake_multi.branches["main"] = fg._hex_sha(1)
+    fake_multi.seed_contents("main", "Cargo.toml", fg.CARGO_TOML_MAIN)
+    fake_multi.seed_contents("main", "Cargo.lock", fg.CARGO_LOCK_MAIN)
+    fake_multi.seed_registry("serde", "1.0.215")
+    fake_multi.seed_registry("tokio", "1.41.0")
+    number_multi = fake_multi.seed_pull(
+        files=[
+            {"filename": "Cargo.toml", "status": "modified", "patch":
+             '@@ -7,2 +7,2 @@\n-serde = "=1.0.210"\n-tokio = { version = "=1.40.0", features = ["full"] }'
+             '\n+serde = "=1.0.215"\n+tokio = { version = "=1.41.0", features = ["full"] }'},
+            {"filename": "Cargo.lock", "status": "modified", "patch":
+             '@@ -6 +6 @@\n-version = "1.0.210"\n+version = "1.0.215"\n@@ -12 +12 @@\n-version = "1.40.0"\n+version = "1.41.0"'},
+        ],
+    )
+    fake_multi.seed_check_runs(fake_multi.pulls[number_multi]["head"]["sha"], REQUIRED_JOBS)
+    verdict = decide(fake_multi, number_multi)
+    check("multi-dependency update eligible", verdict.eligible, str(verdict))
+
     # Mixed file set.
     fake_mixed = fg.FakeGitHub()
     fake_mixed.seed_repo("synthetic-owner", "synthetic-mcp")

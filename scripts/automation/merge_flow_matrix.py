@@ -315,6 +315,23 @@ def run() -> int:
     check("duplicate actions delivery reports ineligibility",
           "not eligible" in steps.get("reason", ""), str(steps))
 
+    # -- a non-Dependabot merge sitting at main's merge commit never bumps ---
+    fake_l, number_l = fg.cargo_scenario()
+    head_l = fake_l.pulls[number_l]["head"]["sha"]
+    fake_l.seed_check_runs(fg._hex_sha(4), REQUIRED_JOBS)
+    merge_flow.run_flow(api_for(fake_l), registry_for(fake_l), tag_lookup_for(fake_l),
+                        pr_number=number_l, head_sha=head_l)
+    # Simulate a different, non-Dependabot merged PR at main's current sha.
+    fake_l.pulls[number_l]["user"]["login"] = "release-engineer"
+    fake_l.pulls[number_l]["state"] = "closed"
+    fake_l.pulls[number_l]["merged"] = True
+    fake_l.pulls[number_l]["merge_commit_sha"] = fake_l.branches["main"]
+    steps = merge_flow.run_flow(api_for(fake_l), registry_for(fake_l), tag_lookup_for(fake_l),
+                                pr_number=number_l, head_sha=head_l)
+    check("non-dependabot merged PR never resumes",
+          "not eligible" in steps.get("reason", "") and "resumed_from_marker" not in steps,
+          str(steps))
+
     if failures:
         for failure in failures:
             print(f"FAIL {failure}")

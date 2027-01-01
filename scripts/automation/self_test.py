@@ -71,7 +71,9 @@ def run() -> int:
         )
 
         status, registry = get(base, "/api/v1/crates/serde/1.0.215")
-        check("registry version exists", status == 200 and registry["vers"] == "1.0.215")
+        check("registry version exists", status == 200
+              and registry["version"]["num"] == "1.0.215"
+              and registry["version"]["crate"] == "serde")
         status, _ = get(base, "/api/v1/crates/serde/9.9.9")
         check("registry missing version 404", status == 404)
 

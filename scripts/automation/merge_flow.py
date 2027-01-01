@@ -165,12 +165,20 @@ def run_flow(
         steps["ecosystem"] = "cargo"
         return steps
     steps["ecosystem"] = verdict.ecosystem
+
+    # Serialization guard: re-read the PR immediately before the approval
+    # decision and fail closed on any drift from the eligibility snapshot.
+    _recheck_snapshot(api, pr_number, head_sha)
+
     # Phase B: approve the exact verified head.
     api.post(f"/pulls/{pr_number}/reviews", {"event": "APPROVE", "commit_id": head_sha})
     steps["approved"] = True
 
-    # Phase C: merge, bound to the same verified head. 405/409 are surfaced,
-    # never retried against a moving target.
+    # Phase C: merge, bound to the same verified head. The PR is re-read
+    # immediately before the merge so a mid-flight state change fails closed;
+    # 405/409 from upstream are surfaced, never retried against a moving
+    # target.
+    _recheck_snapshot(api, pr_number, head_sha)
     try:
         merged = api.put(
             f"/pulls/{pr_number}/merge",
@@ -195,6 +203,24 @@ def run_flow(
         )
     )
     return steps
+
+
+def _recheck_snapshot(api: GitHubApi, pr_number: int, head_sha: str) -> None:
+    """Fail closed when the PR drifted from the eligibility snapshot."""
+    pr = api.get(f"/pulls/{pr_number}")
+    if (pr.get("user") or {}).get("login") != eligibility.DEPENDABOT_ACTOR:
+        raise FlowError(f"author changed to {(pr.get('user') or {}).get('login')!r}")
+    if pr.get("state") != "open":
+        raise FlowError(f"pull request is no longer open ({pr.get('state')!r})")
+    if (pr.get("base") or {}).get("ref") != "main":
+        raise FlowError(f"base changed to {(pr.get('base') or {}).get('ref')!r}")
+    current_head = (pr.get("head") or {}).get("sha")
+    if current_head != head_sha:
+        raise FlowError(f"head moved: expected {head_sha}, found {current_head}")
+    head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+    base_repo = ((pr.get("base") or {}).get("repo") or {}).get("full_name")
+    if head_repo != base_repo:
+        raise FlowError("head repository changed")
 
 
 def _resume_from_marker(api: GitHubApi, pr_number: int, poll_kwargs: dict, registry_lookup, tag_lookup, required_jobs: list[str]) -> tuple[str, dict] | None:

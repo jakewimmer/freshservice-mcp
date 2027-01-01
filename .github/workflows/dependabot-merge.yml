@@ -37,7 +37,10 @@ permissions:
   actions: write
 
 concurrency:
-  group: dependabot-merge-${{ github.event.workflow_run.head_sha || inputs.head }}
+  # Repository-wide serialization: at most one eligibility/merge decision
+  # runs at a time, so no two dependency updates can decide against the
+  # same main state or interleave their writes.
+  group: dependabot-merge
   cancel-in-progress: false
 
 jobs:

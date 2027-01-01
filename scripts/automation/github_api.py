@@ -94,6 +94,24 @@ class GitHubApi:
             raise ApiError(500, f"unexpected content encoding for {path}")
         return base64.b64decode(payload["content"]).decode()
 
+    def get_all_pages(self, path: str, per_page: int = 100) -> list:
+        """Collect every page of a list endpoint, bounded by short pages.
+
+        A final full page ends the loop only because the next page returns
+        empty; no result is ever dropped for size.
+        """
+        items: list = []
+        page = 1
+        separator = "&" if "?" in path else "?"
+        while True:
+            batch = self.get(f"{path}{separator}per_page={per_page}&page={page}")
+            if not isinstance(batch, list):
+                raise ApiError(500, f"expected a list from {path}, got {type(batch).__name__}")
+            items.extend(batch)
+            if len(batch) < per_page:
+                return items
+            page += 1
+
 
 class RegistryApi:
     """crates.io read-only lookup client."""
@@ -103,6 +121,13 @@ class RegistryApi:
         self.transport = transport or Transport()
 
     def lookup(self, name: str, version: str) -> dict | None:
+        """Return the crates.io version entry in the documented shape.
+
+        The live API wraps the version object: {"version": {"crate": ...,
+        "num": ..., "yanked": ...}}. The wrapper is validated and unwrapped
+        here so callers see the inner object; missing or malformed metadata
+        fails closed.
+        """
         url = f"{self.base}/api/v1/crates/{name}/{version}"
         try:
             status, payload = self.transport.request("GET", url, None, None)
@@ -110,4 +135,18 @@ class RegistryApi:
             if error.status == 404:
                 return None
             raise
-        return payload if status == 200 else None
+        if status != 200:
+            return None
+        inner = payload.get("version") if isinstance(payload, dict) else None
+        if not isinstance(inner, dict):
+            raise ApiError(502, "crates.io response carries no version object")
+        if inner.get("crate") != name or inner.get("num") != version:
+            raise ApiError(
+                502,
+                f"crates.io response identity mismatch for {name}/{version}",
+            )
+        if not isinstance(inner.get("yanked"), bool):
+            raise ApiError(
+                502, f"crates.io response carries no boolean yanked flag for {name}/{version}"
+            )
+        return inner

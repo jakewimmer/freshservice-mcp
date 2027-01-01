@@ -229,6 +229,13 @@ def classify_actions(files: list[dict], tag_lookup) -> str:
             old_ref, new_ref = old_use.group("ref"), new_use.group("ref")
             if not SHA_RE.match(new_ref):
                 raise Rejected(f"new reference for {new_use.group('action')} is not a full SHA: {new_ref!r}")
+            old_comment = old_use.group("comment")
+            if not SHA_RE.match(old_ref) or old_comment is None:
+                raise Rejected(
+                    f"previous reference for {new_use.group('action')} "
+                    f"({old_ref!r}) is not a fully pinned SHA with a version "
+                    "comment; the update's version delta is unverifiable"
+                )
             comment = new_use.group("comment")
             if comment is None:
                 raise Rejected(f"new pin for {new_use.group('action')} carries no version comment")
@@ -240,10 +247,9 @@ def classify_actions(files: list[dict], tag_lookup) -> str:
                 raise Rejected(
                     f"version comment {comment} does not resolve to the pinned SHA for {new_use.group('action')}"
                 )
-            if SHA_RE.match(old_ref):
-                old_kind, _, _ = _version_bump(old_use.group("comment") or "0.0.0", comment)
-                if old_kind == "major":
-                    raise Rejected(f"{new_use.group('action')}: major updates require manual review")
+            old_kind, _, _ = _version_bump(old_comment, comment)
+            if old_kind == "major":
+                raise Rejected(f"{new_use.group('action')}: major updates require manual review")
     if not files:
         raise Rejected("no workflow changes found")
     return "github_actions"
@@ -278,7 +284,7 @@ def check_pull_eligibility(
     if expected_head_sha is not None and head_sha != expected_head_sha:
         raise Rejected(f"head moved: expected {expected_head_sha}, found {head_sha}")
 
-    files = api.get(f"/repos/{repo}/pulls/{pr_number}/files")
+    files = api.get_all_pages(f"/repos/{repo}/pulls/{pr_number}/files")
     main_toml = api.get_contents(main_branch, "Cargo.toml") or ""
     main_lock = api.get_contents(main_branch, "Cargo.lock") or ""
     names = {entry["filename"] for entry in files}
