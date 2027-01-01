@@ -261,11 +261,22 @@ jobs:
 
             existing = digests(existing_dir)
             rebuilt = digests(staging_dir)
-            if existing != rebuilt:
+            # Resumability: every EXISTING draft asset must belong to the
+            # rebuilt set with an equal digest (extra or same-name/
+            # different-bytes assets stop without mutation), but the draft
+            # may be a proper subset — the interrupted-upload shape — and
+            # only its missing assets are uploaded afterwards.
+            unknown = sorted(set(existing) - set(rebuilt))
+            mismatched = sorted(
+                name for name, digest in existing.items()
+                if name in rebuilt and rebuilt[name] != digest
+            )
+            if unknown or mismatched:
                 sys.exit(
                     "draft assets do not match the rebuilt set by digest; "
-                    f"stopping: existing={existing} rebuilt={rebuilt}"
+                    f"stopping: unknown={unknown} mismatched={mismatched}"
                 )
+            print("missing assets to upload:", sorted(set(rebuilt) - set(existing)))
           PY
             comm -13 \
               <(find existing-draft -maxdepth 1 -type f -printf "%f\n" | sort) \
