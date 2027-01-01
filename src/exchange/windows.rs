@@ -380,14 +380,18 @@ pub(super) fn link_stage(
         // path instead. The staged SOURCE is still the held handle; naming
         // the TARGET by path matches the Unix linkat publication shape, and
         // with no-replace set an existing target of any kind fails closed.
-        let full = format!(
-            "\\??\\{}",
-            root_path
-                .join(final_name)
-                .display()
-                .to_string()
-                .replace('/', "\\")
-        );
+        // A canonicalized root may already carry the \\?\ (or \\?\UNC\)
+        // verbatim prefix; strip it so the NT prefix lands exactly once.
+        let raw = root_path
+            .join(final_name)
+            .display()
+            .to_string()
+            .replace('/', "\\");
+        let unc = raw
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\??\UNC\{rest}"));
+        let local = raw.strip_prefix(r"\\?\").map(|rest| format!(r"\??\{rest}"));
+        let full = unc.or(local).unwrap_or_else(|| format!(r"\??\{raw}"));
         full.encode_utf16().collect::<Vec<u16>>()
     };
     // FILE_RENAME_INFO is variable-length: the repr(C) header plus the

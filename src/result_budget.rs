@@ -398,6 +398,11 @@ mod tests {
     }
 
     #[test]
+    // Windows keeps the exchange root open through a held handle that does
+    // not share delete, so the operator directory cannot be removed while
+    // the server runs — a stronger guarantee than this Unix-specific test
+    // exercises (publishing fails because the directory vanished).
+    #[cfg(not(windows))]
     fn completed_write_never_becomes_a_retryable_failure() {
         // A failing exchange: the operator directory is removed after open.
         let temp = tempfile::tempdir().expect("tempdir");
