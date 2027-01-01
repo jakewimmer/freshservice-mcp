@@ -424,6 +424,12 @@ async fn batch_redirect_mutation_is_unknown_with_received_status() {
             .as_str()
             .is_some_and(|text| text.contains("redirect"))
     );
+    assert!(
+        items[0]["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("do not repeat")),
+        "the stopped batch item's unknown receipt carries the reconcile guidance"
+    );
     assert_eq!(items[1]["outcome"], json!("not_attempted"));
     // The complete journal holds exactly the one stopped item's request: no
     // followed redirect and no dispatch to the tail item.
