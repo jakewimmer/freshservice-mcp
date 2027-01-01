@@ -381,7 +381,7 @@ pub(super) fn link_stage(
         // the TARGET by path matches the Unix linkat publication shape, and
         // with no-replace set an existing target of any kind fails closed.
         let full = format!(
-            "\\\\??\\\\{}",
+            "\\??\\{}",
             root_path
                 .join(final_name)
                 .display()
