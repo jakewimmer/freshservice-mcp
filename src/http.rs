@@ -616,10 +616,12 @@ const MAX_LINK_HEADER_LEN: usize = 2048;
 
 /// Bounded rel="next" detection from the documented Link response header.
 ///
-/// The header value is only inspected for the documented rel parameter; the
-/// target URL is never retained, surfaced, or fetched. A missing, oversized,
-/// or non-UTF-8 header is treated as absent so hostile values can never shape
-/// behavior beyond the next-page boolean.
+/// Only parameter segments after a target's closing `>` are inspected for
+/// the documented relation, so a target URL that merely contains the text
+/// rel=next cannot set the boolean. The target URL itself is never retained,
+/// surfaced, or fetched; a missing, oversized, or non-UTF-8 header is treated
+/// as absent so hostile values cannot shape behavior beyond the next-page
+/// boolean.
 fn link_next(headers: &HeaderMap) -> bool {
     let Some(value) = headers.get("link") else {
         return false;
@@ -630,8 +632,11 @@ fn link_next(headers: &HeaderMap) -> bool {
     if text.len() > MAX_LINK_HEADER_LEN {
         return false;
     }
-    let lowered = text.to_ascii_lowercase();
-    lowered.contains("rel=\"next\"") || lowered.contains("rel=next")
+    text.split('>').skip(1).any(|params| {
+        let params = params.split('<').next().unwrap_or("");
+        let lowered = params.to_ascii_lowercase();
+        lowered.contains("rel=\"next\"") || lowered.contains("rel=next")
+    })
 }
 
 pub fn rate_limit_from(headers: &HeaderMap) -> Option<RateLimitInfo> {

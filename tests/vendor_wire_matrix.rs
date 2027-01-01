@@ -90,6 +90,31 @@ async fn link_header_drives_conservative_pagination() {
     );
     harness.shutdown().await;
 
+    // A target URL that merely contains the text rel=next carries no
+    // relation parameter and must not set the continuation boolean: with a
+    // partial page the conservative rule reports a verified end.
+    let decoy = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/tickets"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"tickets": [{"id": 1}]}))
+                .insert_header("Link", "<https://decoy.test/api/v2/rel=next>"),
+        )
+        .mount(&decoy)
+        .await;
+    let harness = spawn_harness(format!("{}/api/v2", decoy.uri()).parse().expect("uri")).await;
+    let output = harness
+        .call_tool("ticket_read", json!({"action": "list", "per_page": 10}))
+        .await
+        .expect("list succeeds");
+    assert_eq!(
+        output["pagination"]["more_pages"],
+        json!(false),
+        "a rel=next substring inside the target URL is not a relation"
+    );
+    harness.shutdown().await;
+
     // A full page without the header stays a conservative, uncertain
     // continuation; a partial page without it is a verified end.
     let bare = MockServer::start().await;
@@ -385,9 +410,25 @@ async fn filter_expression_boundary_and_total() {
         .expect_err("a 513-character expression is rejected");
     assert!(error.contains("512"), "{error}");
 
-    // The journal holds the accepted dispatches only: the rejected
-    // expression never left the process.
+    // The documented limit counts characters: a 512-character multibyte
+    // expression traverses the transport and dispatches exactly once.
+    let multibyte = "é".repeat(512);
+    let output = harness
+        .call_tool(
+            "ticket_read",
+            json!({"action": "filter", "query": multibyte}),
+        )
+        .await
+        .expect("a 512-character multibyte expression is accepted");
+    assert_eq!(output["pagination"]["page"], json!(1));
+
+    // The journal holds the accepted dispatches only: rejected expressions
+    // never left the process.
     let received: Vec<Request> = server.received_requests().await.expect("journal");
-    assert_eq!(received.len(), 2, "one filter + one boundary dispatch");
+    assert_eq!(
+        received.len(),
+        3,
+        "named + ASCII boundary + multibyte dispatch"
+    );
     harness.shutdown().await;
 }
