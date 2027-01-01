@@ -116,6 +116,11 @@ fn build_origin(domain: &str) -> Result<(String, Url), Error> {
 
 /// Reduce the raw input to a lowercase validated hostname.
 fn normalize(raw: &str) -> Result<String, Error> {
+    if raw.chars().any(char::is_control) {
+        return Err(Error::InvalidDomain {
+            reason: "the domain must not contain control characters".to_owned(),
+        });
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(Error::InvalidDomain {
@@ -382,12 +387,21 @@ mod tests {
                 "{hostile}: {err}"
             );
         }
-        // Control characters are refused in every position, including inside
-        // a pasted URL's dropped path.
+        // Control characters are refused in every raw-input position,
+        // including boundaries that trim() would otherwise remove.
         for hostile in [
             "https://mycompany.freshservice.com/\u{0}",
             "https://mycompany.freshservice.com\u{7f}",
             "mycompany.freshservice.com\u{1}",
+            "\nmycompany.freshservice.com",
+            "mycompany.freshservice.com\r",
+            "\tmycompany.freshservice.com",
+            "https://mycompany.freshservice.com\n",
+            "https://mycompany.freshservice.com/\r",
+            "\thttps://mycompany.freshservice.com",
+            "\rmycompany.freshservice.com",
+            "mycompany.freshservice.com\t",
+            "https://mycompany.freshservice.com\r",
         ] {
             assert!(
                 matches!(unparseable(hostile), Error::InvalidDomain { .. }),

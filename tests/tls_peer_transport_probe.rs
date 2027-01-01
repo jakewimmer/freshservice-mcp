@@ -92,6 +92,42 @@ async fn raw_rustls_handshake_reaches_the_tls_peer() {
 }
 
 #[tokio::test]
+async fn tls_recorder_captures_and_rejects_unexpected_credential_headers() {
+    let (ca_der, leaf_key, leaf_cert) = generate_chain(HOST);
+    let (peer, task) = spawn_tls_peer(&ca_der, leaf_key, leaf_cert, ok_response()).await;
+    let url: reqwest::Url = format!("https://{HOST}/probe").parse().expect("url");
+    let client = client_builder()
+        .resolve_to_addrs(HOST, &[peer.addr])
+        .tls_certs_only(vec![
+            reqwest::Certificate::from_der(ca_der.as_ref()).expect("certificate"),
+        ])
+        .build()
+        .expect("client builds");
+    let response = client
+        .get(url)
+        .header("Proxy-Authorization", "Bearer synthetic-credential")
+        .send()
+        .await
+        .expect("loopback request succeeds");
+    assert_eq!(response.status().as_u16(), 200);
+
+    let requests = peer.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .headers
+            .iter()
+            .any(|(name, _)| name == "proxy-authorization"),
+        "the recorder must preserve unexpected headers: {requests:?}"
+    );
+    assert!(
+        !common::anonymous_get_headers_allowed(&requests[0].headers),
+        "the anonymous request allowlist must reject a credential header"
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn reqwest_with_tls_certs_only_reaches_the_tls_peer() {
     // tls_certs_only is what the fetch_storage and portal-discovery test
     // seams use for a supplied root: on Windows the platform verifier

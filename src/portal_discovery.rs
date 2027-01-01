@@ -57,18 +57,22 @@ const CALLBACK_PATH: &str = "/freshid/authorize_callback";
 /// The redirect query keys that must each appear exactly once when decoded.
 const REQUIRED_HINTS: [&str; 3] = ["target_portal", "hd", "redirect_uri"];
 
+fn absolute_lookup_name(host: &str) -> String {
+    format!("{host}.")
+}
+
 /// The canonical tenant hostname a custom portal resolves to, formatted as
 /// `<tenant>.freshservice.com`.
 pub async fn resolve_custom_portal(host: &str) -> Result<String, Error> {
     let future = async {
-        // One absolute lookup: the full answer set is classified and pinned,
-        // so a later answer change is never consulted by the dialer.
-        let resolved =
-            tokio::net::lookup_host((host, 443u16))
-                .await
-                .map_err(|_| Error::DnsRejected {
-                    reason: "the portal host could not be resolved".to_owned(),
-                })?;
+        // The trailing dot makes this resolver query absolute, avoiding search-domain suffixing.
+        // Classification and pinning still use the full answer set for the bare host.
+        let absolute_host = absolute_lookup_name(host);
+        let resolved = tokio::net::lookup_host((absolute_host.as_str(), 443u16))
+            .await
+            .map_err(|_| Error::DnsRejected {
+                reason: "the portal host could not be resolved".to_owned(),
+            })?;
         let mut answers = Vec::new();
         for socket in resolved {
             answers.push(socket.ip());
@@ -164,8 +168,8 @@ struct StrictUrl {
 }
 
 /// Parse one decoded hint URL, inspecting the raw authority before any URL
-/// normalization: userinfo, percent escapes, ports other than the literal
-/// `:443`, fragments, and raw dot segments all fail closed. The host is
+/// normalization: userinfo, encoded authority or path bytes, ports other than
+/// the literal `:443`, fragments, and raw dot segments all fail closed. The host is
 /// lowercase and fully validated as a DNS name.
 fn parse_strict_https_url(raw: &str, allow_query: bool) -> Result<StrictUrl, Error> {
     let reject = |reason: &str| {
@@ -218,6 +222,9 @@ fn parse_strict_https_url(raw: &str, allow_query: bool) -> Result<StrictUrl, Err
     if !allow_query && query.is_some() {
         return reject("the URL must not carry a query");
     }
+    if path.contains('%') {
+        return reject("the URL path must not carry encoded bytes");
+    }
     for segment in path.split('/') {
         if segment == "." || segment == ".." {
             return reject("the URL path must not contain dot segments");
@@ -230,8 +237,8 @@ fn parse_strict_https_url(raw: &str, allow_query: bool) -> Result<StrictUrl, Err
     })
 }
 
-/// Decode one form component exactly once, rejecting malformed escapes,
-/// double encoding, and non-UTF-8 results.
+/// Decode one form component exactly once, rejecting malformed escapes and
+/// non-UTF-8 results while preserving any remaining percent text.
 fn decode_component_once(raw: &str) -> Result<String, Error> {
     let bytes = raw.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -265,12 +272,6 @@ fn decode_component_once(raw: &str) -> Result<String, Error> {
     let decoded = String::from_utf8(out).map_err(|_| Error::DestinationNotAllowed {
         reason: "the redirect query must be valid UTF-8 after decoding".to_owned(),
     })?;
-    // A remaining percent sign means double encoding: refused.
-    if decoded.contains('%') {
-        return Err(Error::DestinationNotAllowed {
-            reason: "the redirect query must not be double-encoded".to_owned(),
-        });
-    }
     Ok(decoded)
 }
 
@@ -413,6 +414,13 @@ mod tests {
 
     const TENANT: &str = "mycompany";
 
+    #[test]
+    fn resolver_lookup_name_is_absolute_without_changing_the_host() {
+        let host = "portal.example.test";
+        assert_eq!(absolute_lookup_name(host), "portal.example.test.");
+        assert_eq!(host, "portal.example.test");
+    }
+
     /// The documented redirect shape: one org label under myfreshworks.com
     /// on /oauth/authorize, with the three matching tenant hints.
     fn documented_location(tenant: &str, org: &str) -> String {
@@ -452,6 +460,18 @@ mod tests {
              authorize_callback?"
         );
         assert_eq!(tenant_of(&tolerant), format!("{TENANT}.freshservice.com"));
+        let nested_query = format!(
+            "https://org.myfreshworks.com/oauth/authorize?\
+             target_portal=https%3A%2F%2F{TENANT}.freshservice.com%2F&\
+             hd={TENANT}&\
+             redirect_uri=https%3A%2F%2F{TENANT}.freshservice.com%2Ffreshid%2F\
+             authorize_callback%3Fstate%3Da%252Fb"
+        );
+        assert_eq!(
+            tenant_of(&nested_query),
+            format!("{TENANT}.freshservice.com"),
+            "encoded values in the optional callback query remain data"
+        );
     }
 
     #[test]
@@ -528,6 +548,14 @@ mod tests {
             format!("{authorize}target_portal=https:%%2F&hd={TENANT}&{callback}"),
             format!(
                 "{authorize}target_portal=https%253A%252F%252F{tenant}%252F&hd={TENANT}&{callback}"
+            ),
+            // Encoded callback path segments must not normalize into another path.
+            format!(
+                "{authorize}{target}&hd={TENANT}&redirect_uri=https%3A%2F%2F{tenant}%2Ffreshid%2F%252e%252e%2Fauthorize_callback"
+            ),
+            // The component decoder only removes one outer layer; escaped authority bytes stay invalid.
+            format!(
+                "{authorize}target_portal=https%3A%2F%2F%252F{tenant}%2F&hd={TENANT}&{callback}"
             ),
         ] {
             assert!(

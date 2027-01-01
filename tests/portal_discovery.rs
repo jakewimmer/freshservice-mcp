@@ -7,7 +7,8 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{
-    generate_ca, generate_chain, generate_leaf_with_ca, spawn_stalling_tls_peer, spawn_tls_peer,
+    generate_ca, generate_chain, generate_leaf_with_ca, spawn_stalling_tls_peer,
+    spawn_tls_handshake_stalling_peer, spawn_tls_peer,
 };
 use freshservice_mcp::error::Error;
 use freshservice_mcp::portal_discovery::{
@@ -63,6 +64,11 @@ async fn anonymous_portal_transport_proves_one_clean_get() {
     assert_eq!(request.host_header.as_deref(), Some(PORTAL_HOST));
     assert!(!request.authorization_present, "discovery is anonymous");
     assert!(!request.cookie_present, "discovery sends no cookies");
+    assert!(
+        common::anonymous_get_headers_allowed(&request.headers),
+        "discovery headers must satisfy the complete anonymous allowlist: {:?}",
+        request.headers
+    );
     // The peer keeps accepting connections by design; end it explicitly.
     task.abort();
 }
@@ -105,7 +111,7 @@ async fn portal_transport_rejects_hostile_responses_without_following() {
 }
 
 #[tokio::test]
-async fn portal_total_deadline_covers_tls_and_headers_without_replay() {
+async fn portal_total_deadline_covers_response_header_stall_without_replay() {
     let (ca, ca_params, ca_key) = generate_ca();
     let (leaf_key, leaf_cert) = generate_leaf_with_ca(&ca_params, &ca_key, PORTAL_HOST);
     let (peer, task) = spawn_stalling_tls_peer(leaf_key, leaf_cert).await;
@@ -124,10 +130,30 @@ async fn portal_total_deadline_covers_tls_and_headers_without_replay() {
         elapsed < Duration::from_secs(10),
         "no retry or reconnect after the deadline: {elapsed:?}"
     );
-    assert_eq!(
-        peer.requests().len(),
-        1,
-        "exactly one request; no replay after the stall"
+    assert_eq!(peer.connections(), 1, "exactly one accepted connection");
+    assert_eq!(peer.requests().len(), 1, "exactly one request; no replay");
+    task.abort();
+}
+
+#[tokio::test]
+async fn portal_total_deadline_covers_tls_handshake_stall_without_replay() {
+    let (peer, task) = spawn_tls_handshake_stalling_peer().await;
+    let start = Instant::now();
+    let result = resolve_custom_portal_pinned(PORTAL_HOST, &[peer.addr], None).await;
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(result, Err(Error::Timeout)),
+        "a stalled TLS handshake must time out: {result:?}"
     );
+    assert!(
+        elapsed >= DISCOVERY_DEADLINE - Duration::from_millis(100),
+        "the deadline must cover the TLS handshake: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "no retry or reconnect after the deadline: {elapsed:?}"
+    );
+    assert_eq!(peer.connections(), 1, "exactly one accepted connection");
+    assert!(peer.requests().is_empty(), "TLS handshake never completed");
     task.abort();
 }

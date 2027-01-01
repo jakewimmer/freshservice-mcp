@@ -57,8 +57,9 @@ jobs:
       - name: Tests (native)
         shell: pwsh
         run: cargo test --locked --no-fail-fast
-        # Exchange confinement, subprocess stdio capture, and the discovery
-        # deadline all run natively here; no platform silently skips tests.
+        # Subprocess stdio capture and the discovery deadline run natively here.
+        # The staging-name inode guarantee remains Linux-gated until native Windows
+        # exchange support lands; remove that gate with the Windows exchange work.
 
   windows-build:
     runs-on: windows-2025

@@ -6,6 +6,7 @@
 //! and loader-required system variables are visible to the binary.
 
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -495,6 +496,33 @@ pub struct TlsRequest {
     pub host_header: Option<String>,
     pub authorization_present: bool,
     pub cookie_present: bool,
+    pub headers: Vec<(String, String)>,
+}
+
+/// Check the complete header contract for anonymous portal discovery.
+pub fn anonymous_get_headers_allowed(headers: &[(String, String)]) -> bool {
+    const ALLOWED: [&str; 6] = [
+        "host",
+        "accept",
+        "content-type",
+        "content-length",
+        "user-agent",
+        "accept-encoding",
+    ];
+    const CREDENTIAL_HEADERS: [&str; 5] = [
+        "authorization",
+        "cookie",
+        "proxy-authorization",
+        "proxy-authenticate",
+        "x-api-key",
+    ];
+    headers.iter().all(|(name, _)| {
+        ALLOWED.contains(&name.as_str())
+            && !CREDENTIAL_HEADERS.contains(&name.as_str())
+            && !["token", "secret", "key"]
+                .iter()
+                .any(|marker| name.contains(marker))
+    })
 }
 /// A controlled TLS peer presenting the given certificate. The peer accepts
 /// multiple connections (up to a bounded number) and records every request it
@@ -505,12 +533,18 @@ pub struct TlsPeer {
     pub addr: std::net::SocketAddr,
     recorded: Arc<Mutex<Vec<TlsRequest>>>,
     errors: Arc<Mutex<Vec<String>>>,
+    connection_count: Arc<AtomicUsize>,
 }
 
 impl TlsPeer {
     /// Every request the peer has observed so far.
     pub fn requests(&self) -> Vec<TlsRequest> {
         self.recorded.lock().expect("record lock").clone()
+    }
+
+    /// Number of accepted TCP connections, including handshakes still in progress.
+    pub fn connections(&self) -> usize {
+        self.connection_count.load(Ordering::SeqCst)
     }
 
     /// Every connection or handshake failure the peer observed. An empty
@@ -571,6 +605,75 @@ pub fn generate_leaf_with_ca(
     )
 }
 
+async fn serve_tls_connection(
+    stream: tokio::net::TcpStream,
+    acceptor: TlsAcceptor,
+    script: Vec<u8>,
+    hold: Duration,
+    recorded: Arc<Mutex<Vec<TlsRequest>>>,
+    errors: Arc<Mutex<Vec<String>>>,
+) -> bool {
+    let mut tls = match acceptor.accept(stream).await {
+        Ok(tls) => tls,
+        Err(error) => {
+            errors
+                .lock()
+                .expect("error lock")
+                .push(format!("handshake failed: {error:?}"));
+            return false;
+        }
+    };
+    let mut head = Vec::new();
+    let mut buffer = [0u8; 1024];
+    while let Ok(read) = tls.read(&mut buffer).await {
+        if read == 0 {
+            break;
+        }
+        head.extend_from_slice(&buffer[..read]);
+        if head.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = text.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split(' ');
+    let method = parts.next().unwrap_or_default().to_owned();
+    let path = parts.next().unwrap_or_default().to_owned();
+    let mut host_header = None;
+    let mut authorization_present = false;
+    let mut cookie_present = false;
+    let mut headers = Vec::new();
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim().to_owned();
+        match name.as_str() {
+            "host" => host_header = Some(value.clone()),
+            "authorization" => authorization_present = true,
+            "cookie" => cookie_present = true,
+            _ => {}
+        }
+        headers.push((name, value));
+    }
+    recorded.lock().expect("record lock").push(TlsRequest {
+        method,
+        path,
+        host_header,
+        authorization_present,
+        cookie_present,
+        headers,
+    });
+    if tls.write_all(&script).await.is_err() {
+        return true;
+    }
+    let _ = tls.flush().await;
+    tokio::time::sleep(hold).await;
+    true
+}
+
 /// Start a TLS peer that records the first request and responds with the
 /// scripted bytes. Returns the peer plus its task handle so tests can observe
 /// the lifecycle (e.g. a rejected handshake).
@@ -615,83 +718,49 @@ pub async fn spawn_tls_peer_with_hold(
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let errors = Arc::new(Mutex::new(Vec::new()));
+    let connection_count = Arc::new(AtomicUsize::new(0));
     let shared = Arc::clone(&recorded);
     let shared_errors = Arc::clone(&errors);
+    let shared_connections = Arc::clone(&connection_count);
     let handle = tokio::spawn(async move {
-        // Serve up to 8 sequential connections so tests can observe both
-        // positive fetches and the absence of fetches across many calls.
-        for _ in 0..8 {
-            let (stream, _) = match listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    shared_errors
-                        .lock()
-                        .expect("error lock")
-                        .push(format!("accept failed: {error}"));
-                    return;
+        let mut connections = tokio::task::JoinSet::new();
+        let mut accepted_count = 0;
+        let mut accepting = true;
+        while accepting || !connections.is_empty() {
+            tokio::select! {
+                accepted = listener.accept(), if accepting => {
+                    match accepted {
+                        Ok((stream, _)) => {
+                            shared_connections.fetch_add(1, Ordering::SeqCst);
+                            accepted_count += 1;
+                            if accepted_count == 8 {
+                                accepting = false;
+                            }
+                            let acceptor = acceptor.clone();
+                            let script = script.clone();
+                            let recorded = Arc::clone(&shared);
+                            let errors = Arc::clone(&shared_errors);
+                            connections.spawn(async move {
+                                serve_tls_connection(
+                                    stream, acceptor, script, hold, recorded, errors,
+                                ).await
+                            });
+                        }
+                        Err(error) => {
+                            shared_errors
+                                .lock()
+                                .expect("error lock")
+                                .push(format!("accept failed: {error}"));
+                            accepting = false;
+                        }
+                    }
                 }
-            };
-            let mut tls = match acceptor.accept(stream).await {
-                Ok(tls) => tls,
-                // A rejected handshake (the client abandoning a connection
-                // whose certificate identity failed) ends this connection
-                // attempt; the peer keeps serving later connections only in
-                // the accept loop below — after an identity failure there is
-                // nothing more to serve. The failure itself is recorded so
-                // tests can attribute a client-side Connect error.
-                Err(error) => {
-                    shared_errors
-                        .lock()
-                        .expect("error lock")
-                        .push(format!("handshake failed: {error:?}"));
-                    return;
-                }
-            };
-            let mut head = Vec::new();
-            let mut buffer = [0u8; 1024];
-            while let Ok(read) = tls.read(&mut buffer).await {
-                if read == 0 {
-                    break;
-                }
-                head.extend_from_slice(&buffer[..read]);
-                if head.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
+                completed = connections.join_next(), if !connections.is_empty() => {
+                    if matches!(completed, Some(Ok(false))) {
+                        accepting = false;
+                    }
                 }
             }
-            let text = String::from_utf8_lossy(&head).into_owned();
-            let mut lines = text.split("\r\n");
-            let request_line = lines.next().unwrap_or_default();
-            let mut parts = request_line.split(' ');
-            let method = parts.next().unwrap_or_default().to_owned();
-            let path = parts.next().unwrap_or_default().to_owned();
-            let mut host_header = None;
-            let mut authorization_present = false;
-            let mut cookie_present = false;
-            for line in lines {
-                let Some((name, value)) = line.split_once(':') else {
-                    continue;
-                };
-                let name = name.trim().to_ascii_lowercase();
-                let value = value.trim();
-                match name.as_str() {
-                    "host" => host_header = Some(value.to_owned()),
-                    "authorization" => authorization_present = true,
-                    "cookie" => cookie_present = true,
-                    _ => {}
-                }
-            }
-            shared.lock().expect("record lock").push(TlsRequest {
-                method,
-                path,
-                host_header,
-                authorization_present,
-                cookie_present,
-            });
-            if tls.write_all(&script).await.is_err() {
-                return;
-            }
-            let _ = tls.flush().await;
-            tokio::time::sleep(hold).await;
         }
     });
     (
@@ -699,6 +768,7 @@ pub async fn spawn_tls_peer_with_hold(
             addr,
             recorded,
             errors,
+            connection_count,
         },
         handle,
     )
@@ -718,6 +788,49 @@ pub async fn spawn_stalling_tls_peer(
         Duration::from_secs(60),
     )
     .await
+}
+
+/// Accept loopback TCP connections without sending any TLS handshake bytes.
+pub async fn spawn_tls_handshake_stalling_peer() -> (TlsPeer, tokio::task::JoinHandle<()>) {
+    let listener = AsyncTcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let connection_count = Arc::new(AtomicUsize::new(0));
+    let accepted = Arc::clone(&connection_count);
+    let shared_errors = Arc::clone(&errors);
+    let handle = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let (stream, _) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    shared_errors
+                        .lock()
+                        .expect("error lock")
+                        .push(format!("accept failed: {error}"));
+                    break;
+                }
+            };
+            accepted.fetch_add(1, Ordering::SeqCst);
+            connections.spawn(async move {
+                let _stream = stream;
+                std::future::pending::<()>().await;
+            });
+        }
+        while connections.join_next().await.is_some() {}
+    });
+    (
+        TlsPeer {
+            addr,
+            recorded,
+            errors,
+            connection_count,
+        },
+        handle,
+    )
 }
 
 /// Generate a fresh self-signed CA usable for paired leaf-signing tests.
