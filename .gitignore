@@ -7,3 +7,7 @@
 # Environment files that could carry tenant credentials.
 .env
 .env.*
+
+# Python bytecode from the automation scripts
+__pycache__/
+*.pyc
