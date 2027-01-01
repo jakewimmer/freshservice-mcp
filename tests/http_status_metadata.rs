@@ -227,9 +227,10 @@ async fn requests_never_reuse_pooled_connections() {
     // The client therefore holds no idle connections: every request dials
     // its own connection, removing the reused-connection path the replay
     // rides on (a practical mitigation, not a formal transport guarantee).
-    // The KeepAlive script answers with server-side keep-alive: a pooling
-    // client would send its second request on connection 1, which this
-    // journal — parked on accept — would never read or record.
+    // The KeepAlive script answers with server-side keep-alive and parses
+    // repeated requests per connection: a pooling client would send its
+    // second request on connection 1, so the CONNECTION count (not the
+    // request count) is what detects reuse.
     let body = b"{\"ok\":true}";
     let mut head = String::from("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n");
     head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
@@ -249,11 +250,14 @@ async fn requests_never_reuse_pooled_connections() {
             .unwrap_or_else(|e| panic!("request {attempt} must complete: {e}"));
         assert_eq!(api.status, 200, "request {attempt}");
     }
+    assert_eq!(journal.requests().len(), 2, "both requests recorded");
     assert_eq!(
-        journal.requests().len(),
+        journal.connections(),
         2,
-        "each request must dial a fresh connection; a pooled keep-alive reuse \
-         would leave the second request unread on connection 1"
+        "each request must dial a fresh connection: with idle pooling \
+         enabled the negative control proves this fixture completes both \
+         requests on ONE connection, so this assertion detects removal of \
+         the pool safeguard"
     );
     journal.abort();
 }

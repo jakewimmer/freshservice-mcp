@@ -360,9 +360,13 @@ async fn single_truncated_200_mutation_is_success_with_unavailable_data() {
 #[tokio::test]
 async fn single_redirect_mutation_receipt_carries_status() {
     let server = MockServer::start().await;
+    // The Location points at an observable loopback target: redirects are
+    // disabled, so a followed redirect would surface here as an extra
+    // recorded request and fail the complete-journal assertion.
+    let location = format!("{}/api/v2/tickets", server.uri());
     Mock::given(method("POST"))
         .and(path("/api/v2/tickets"))
-        .respond_with(ResponseTemplate::new(302))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", location.as_str()))
         .expect(1)
         .mount(&server)
         .await;
@@ -381,15 +385,29 @@ async fn single_redirect_mutation_receipt_carries_status() {
             .as_str()
             .is_some_and(|reason| reason.contains("redirect"))
     );
+    assert!(
+        output["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("do not repeat")),
+        "the unknown receipt carries the reconcile guidance"
+    );
+    // Exactly one dispatch, never followed: the complete journal holds only
+    // the initial mutation request.
+    let journal = server.received_requests().await.expect("journal");
+    assert_eq!(journal.len(), 1, "the redirect must not be followed");
+    assert_eq!(journal[0].url.path(), "/api/v2/tickets");
     harness.shutdown().await;
 }
 
 #[tokio::test]
 async fn batch_redirect_mutation_is_unknown_with_received_status() {
     let server = MockServer::start().await;
+    // Location at an observable loopback target; a followed redirect or a
+    // dispatch to the tail item would appear in the complete journal.
+    let location = format!("{}/api/v2/tickets/2", server.uri());
     Mock::given(method("PUT"))
         .and(path("/api/v2/tickets/1"))
-        .respond_with(ResponseTemplate::new(302))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", location.as_str()))
         .expect(1)
         .mount(&server)
         .await;
@@ -407,6 +425,12 @@ async fn batch_redirect_mutation_is_unknown_with_received_status() {
             .is_some_and(|text| text.contains("redirect"))
     );
     assert_eq!(items[1]["outcome"], json!("not_attempted"));
+    // The complete journal holds exactly the one stopped item's request: no
+    // followed redirect and no dispatch to the tail item.
+    let journal = server.received_requests().await.expect("journal");
+    assert_eq!(journal.len(), 1, "exactly one dispatch, never followed");
+    assert_eq!(journal[0].method, "PUT");
+    assert_eq!(journal[0].url.path(), "/api/v2/tickets/1");
     harness.shutdown().await;
 }
 
