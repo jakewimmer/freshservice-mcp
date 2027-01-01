@@ -48,7 +48,12 @@ async fn pinned_storage_fetch_reaches_the_controlled_peer_without_credentials() 
         Some(&ca_der),
     )
     .await
-    .expect("pinned fetch must succeed against the controlled peer");
+    .unwrap_or_else(|error| {
+        panic!(
+            "pinned fetch must succeed against the controlled peer: {error:?}; peer errors: {:?}",
+            peer.errors()
+        )
+    });
     assert_eq!(bytes, body, "the exact staged bytes must round-trip");
 
     let requests = peer.requests();
@@ -89,7 +94,12 @@ async fn tls_peer_identity_is_verified_against_the_original_hostname() {
         Some(&ca_der),
     )
     .await
-    .expect("the matching-name leaf must be accepted");
+    .unwrap_or_else(|error| {
+        panic!(
+            "the matching-name leaf must be accepted: {error:?}; peer errors: {:?}",
+            good_peer.errors()
+        )
+    });
     assert_eq!(bytes, body);
     good_task.abort();
 
@@ -137,7 +147,12 @@ async fn storage_redirects_are_refused() {
         Some(&ca_der),
     )
     .await;
-    let error = outcome.expect_err("a redirect must be refused");
+    let error = outcome.unwrap_or_else(|error| {
+        panic!(
+            "a redirect must be refused (expected UnexpectedRedirect(302)); got {error}; peer errors: {:?}",
+            peer.errors()
+        )
+    });
     assert!(
         matches!(
             error,
@@ -145,4 +160,5 @@ async fn storage_redirects_are_refused() {
         ),
         "expected UnexpectedRedirect(302), got {error}"
     );
+    let _peer_task_abort = _peer_task.abort();
 }

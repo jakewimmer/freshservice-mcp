@@ -496,20 +496,32 @@ pub struct TlsRequest {
     pub authorization_present: bool,
     pub cookie_present: bool,
 }
-
 /// A controlled TLS peer presenting the given certificate. The peer accepts
 /// multiple connections (up to a bounded number) and records every request it
 /// observes, so tests can prove both positive fetches and the ABSENCE of
-/// fetches.
+/// fetches. Connection and handshake failures are recorded, never swallowed,
+/// so a client-side Connect failure can be attributed to the peer or not.
 pub struct TlsPeer {
     pub addr: std::net::SocketAddr,
     recorded: Arc<Mutex<Vec<TlsRequest>>>,
+    errors: Arc<Mutex<Vec<String>>>,
 }
 
 impl TlsPeer {
     /// Every request the peer has observed so far.
     pub fn requests(&self) -> Vec<TlsRequest> {
         self.recorded.lock().expect("record lock").clone()
+    }
+
+    /// Every connection or handshake failure the peer observed. An empty
+    /// list with a client-side Connect error means the client never reached
+    /// the listener.
+    pub fn errors(&self) -> Vec<String> {
+        self.errors.lock().expect("error lock").clone()
+    }
+
+    fn record_error(&self, message: String) {
+        self.errors.lock().expect("error lock").push(message);
     }
 }
 
@@ -602,14 +614,22 @@ pub async fn spawn_tls_peer_with_hold(
         .expect("server config");
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let recorded = Arc::new(Mutex::new(Vec::new()));
+    let errors = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::clone(&recorded);
+    let shared_errors = Arc::clone(&errors);
     let handle = tokio::spawn(async move {
         // Serve up to 8 sequential connections so tests can observe both
         // positive fetches and the absence of fetches across many calls.
         for _ in 0..8 {
             let (stream, _) = match listener.accept().await {
                 Ok(accepted) => accepted,
-                Err(_) => return,
+                Err(error) => {
+                    shared_errors
+                        .lock()
+                        .expect("error lock")
+                        .push(format!("accept failed: {error}"));
+                    return;
+                }
             };
             let mut tls = match acceptor.accept(stream).await {
                 Ok(tls) => tls,
@@ -617,8 +637,15 @@ pub async fn spawn_tls_peer_with_hold(
                 // whose certificate identity failed) ends this connection
                 // attempt; the peer keeps serving later connections only in
                 // the accept loop below — after an identity failure there is
-                // nothing more to serve.
-                Err(_) => return,
+                // nothing more to serve. The failure itself is recorded so
+                // tests can attribute a client-side Connect error.
+                Err(error) => {
+                    shared_errors
+                        .lock()
+                        .expect("error lock")
+                        .push(format!("handshake failed: {error:?}"));
+                    return;
+                }
             };
             let mut head = Vec::new();
             let mut buffer = [0u8; 1024];
@@ -667,7 +694,14 @@ pub async fn spawn_tls_peer_with_hold(
             tokio::time::sleep(hold).await;
         }
     });
-    (TlsPeer { addr, recorded }, handle)
+    (
+        TlsPeer {
+            addr,
+            recorded,
+            errors,
+        },
+        handle,
+    )
 }
 
 /// Start a TLS peer that records the request and then stalls: it writes

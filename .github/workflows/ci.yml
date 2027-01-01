@@ -56,7 +56,7 @@ jobs:
           toolchain: "1.100.1"
       - name: Tests (native)
         shell: pwsh
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
         # Exchange confinement, subprocess stdio capture, and the discovery
         # deadline all run natively here; no platform silently skips tests.
 
