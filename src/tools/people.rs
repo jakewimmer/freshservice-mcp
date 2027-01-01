@@ -12,8 +12,8 @@ use crate::error::Error;
 use crate::sanitize;
 use crate::tools::projection::pagination;
 use crate::tools::{
-    ToolContext, ToolDef, check_argument_relevance, parse_args, schema_of, validate_page_params,
-    with_rate_limit,
+    ToolContext, ToolDef, action_schema, check_argument_relevance, parse_args, schema_of,
+    validate_page_params, with_rate_limit,
 };
 
 pub fn tool_defs() -> Vec<ToolDef> {
@@ -28,7 +28,10 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: false,
             idempotent: true,
             open_world: true,
-            schema: schema_of::<RequesterReadParams>(),
+            schema: action_schema(
+                schema_of::<RequesterReadParams>(),
+                &[("get", &["requester_id"])],
+            ),
         },
         ToolDef {
             name: "agent_read",
@@ -40,7 +43,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: false,
             idempotent: true,
             open_world: true,
-            schema: schema_of::<AgentReadParams>(),
+            schema: action_schema(schema_of::<AgentReadParams>(), &[("get", &["agent_id"])]),
         },
         ToolDef {
             name: "group_read",
@@ -52,7 +55,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: false,
             idempotent: true,
             open_world: true,
-            schema: schema_of::<GroupReadParams>(),
+            schema: action_schema(schema_of::<GroupReadParams>(), &[("get", &["group_id"])]),
         },
     ]
 }
@@ -88,6 +91,7 @@ pub enum GroupType {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RequesterReadParams {
     /// What to read: list or get.
     pub action: PeopleReadAction,
@@ -125,6 +129,7 @@ pub struct RequesterReadParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AgentReadParams {
     /// What to read: list or get.
     pub action: PeopleReadAction,
@@ -161,6 +166,7 @@ pub struct AgentReadParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GroupReadParams {
     /// What to read: list or get.
     pub action: PeopleReadAction,

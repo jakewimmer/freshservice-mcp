@@ -12,8 +12,8 @@ use crate::error::Error;
 use crate::tools::projection::pagination;
 use crate::tools::tickets_write::require_object;
 use crate::tools::{
-    ToolContext, ToolDef, check_argument_relevance, parse_args, schema_of, validate_page_params,
-    with_rate_limit,
+    ToolContext, ToolDef, action_schema, check_argument_relevance, parse_args, schema_of,
+    validate_page_params, with_rate_limit,
 };
 
 pub fn tool_defs() -> Vec<ToolDef> {
@@ -29,7 +29,10 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: false,
             idempotent: true,
             open_world: true,
-            schema: schema_of::<CatalogReadParams>(),
+            schema: action_schema(
+                schema_of::<CatalogReadParams>(),
+                &[("get", &["display_id"])],
+            ),
         },
         ToolDef {
             name: "catalog_order",
@@ -43,7 +46,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: false,
             idempotent: false,
             open_world: true,
-            schema: schema_of::<CatalogOrderParams>(),
+            schema: action_schema(schema_of::<CatalogOrderParams>(), &[]),
         },
     ]
 }
@@ -58,6 +61,7 @@ pub enum CatalogReadAction {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CatalogReadParams {
     /// What to read: list or get.
     pub action: CatalogReadAction,
@@ -79,6 +83,7 @@ pub struct CatalogReadParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CatalogOrderParams {
     /// Item display ID to request.
     pub display_id: u64,

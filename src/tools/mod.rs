@@ -94,6 +94,29 @@ pub struct ToolDef {
     pub schema: JsonObject,
 }
 
+/// Close a generated wrapper schema and attach action-specific required
+/// fields: one if/then entry per action that carries extra mandatory fields,
+/// so the schema the MCP client sees matches the runtime's per-action
+/// validation (closed enum actions, no unknown wrapper keys, method-specific
+/// required fields). The native field maps inside `fields`, `items`, and
+/// `body` stay open; only the wrapper keys close.
+pub fn action_schema(mut schema: JsonObject, requireds: &[(&str, &[&str])]) -> JsonObject {
+    schema.insert("additionalProperties".to_owned(), Value::from(false));
+    let branches: Vec<Value> = requireds
+        .iter()
+        .map(|(action, required)| {
+            serde_json::json!({
+                "if": {"properties": {"action": {"const": action}}},
+                "then": {"required": required},
+            })
+        })
+        .collect();
+    if !branches.is_empty() {
+        schema.insert("allOf".to_owned(), Value::from(branches));
+    }
+    schema
+}
+
 impl ToolDef {
     pub fn annotations(&self) -> rmcp::model::ToolAnnotations {
         rmcp::model::ToolAnnotations::from_raw(

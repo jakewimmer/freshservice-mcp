@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::error::Error;
 use crate::identifiers::validate_path_segment;
 use crate::limits::MAX_QUERY_PAIRS;
-use crate::tools::{ToolContext, ToolDef, parse_args, schema_of, with_rate_limit};
+use crate::tools::{ToolContext, ToolDef, action_schema, parse_args, schema_of, with_rate_limit};
 
 /// HTTP methods api_write accepts; the input schema documents these as a
 /// closed enum (DELETE is a separate tool).
@@ -31,6 +31,7 @@ pub enum ApiWriteMethod {
 
 /// Parameters for api_write.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ApiWriteParams {
     /// HTTP method: POST, PUT, or PATCH only.
     pub method: ApiWriteMethod,
@@ -45,6 +46,7 @@ pub struct ApiWriteParams {
 
 /// Parameters for api_delete.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ApiDeleteParams {
     /// Tenant-relative path under /api/v2.
     pub path: String,
@@ -55,6 +57,7 @@ pub struct ApiDeleteParams {
 
 /// Parameters for api_read.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ApiReadParams {
     /// Tenant-relative path under /api/v2, e.g. "tickets/42" or
     /// "departments". Optional leading slash is accepted; path traversal,
@@ -67,6 +70,7 @@ pub struct ApiReadParams {
 
 /// One structured query parameter.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct QueryPair {
     /// Parameter name (letters, digits, underscore, hyphen, dot).
     pub name: String,
@@ -91,7 +95,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: false,
             idempotent: true,
             open_world: true,
-            schema: schema_of::<ApiReadParams>(),
+            schema: action_schema(schema_of::<ApiReadParams>(), &[]),
         },
         ToolDef {
             name: "api_write",
@@ -108,7 +112,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: true,
             idempotent: false,
             open_world: true,
-            schema: schema_of::<ApiWriteParams>(),
+            schema: action_schema(schema_of::<ApiWriteParams>(), &[]),
         },
         ToolDef {
             name: "api_delete",
@@ -121,7 +125,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: true,
             idempotent: true,
             open_world: true,
-            schema: schema_of::<ApiDeleteParams>(),
+            schema: action_schema(schema_of::<ApiDeleteParams>(), &[]),
         },
     ]
 }

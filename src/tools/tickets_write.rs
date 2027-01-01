@@ -25,11 +25,14 @@ use serde_json::{Map, Value};
 use crate::error::Error;
 use crate::limits::{BINARY_AGGREGATE_LIMIT, INLINE_ATTACHMENT_LIMIT, MAX_BATCH_ITEMS};
 use crate::tools::receipt;
-use crate::tools::{ToolContext, ToolDef, check_argument_relevance, parse_args, schema_of};
+use crate::tools::{
+    ToolContext, ToolDef, action_schema, check_argument_relevance, parse_args, schema_of,
+};
 
 /// One attachment for a note or reply: inline base64 bytes or a file inside
 /// the exchange directory.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AttachmentInput {
     /// Attachment file name as it should appear on the note.
     pub name: String,
@@ -120,7 +123,19 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: false,
             idempotent: false,
             open_world: true,
-            schema: schema_of::<TicketWriteParams>(),
+            schema: action_schema(
+                schema_of::<TicketWriteParams>(),
+                &[
+                    ("create", &["fields"]),
+                    ("update", &["fields", "ticket_id"]),
+                    ("batch_update", &["tickets"]),
+                    ("add_requested_items", &["ticket_id", "items"]),
+                    (
+                        "update_requested_item",
+                        &["ticket_id", "requested_item_id", "items"],
+                    ),
+                ],
+            ),
         },
         ToolDef {
             name: "ticket_delete",
@@ -133,7 +148,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: true,
             idempotent: true,
             open_world: true,
-            schema: schema_of::<TicketDeleteParams>(),
+            schema: action_schema(schema_of::<TicketDeleteParams>(), &[]),
         },
         ToolDef {
             name: "ticket_note",
@@ -147,7 +162,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: false,
             idempotent: false,
             open_world: true,
-            schema: schema_of::<TicketNoteParams>(),
+            schema: action_schema(schema_of::<TicketNoteParams>(), &[]),
         },
         ToolDef {
             name: "ticket_note_delete",
@@ -160,7 +175,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: true,
             idempotent: true,
             open_world: true,
-            schema: schema_of::<TicketNoteDeleteParams>(),
+            schema: action_schema(schema_of::<TicketNoteDeleteParams>(), &[]),
         },
         ToolDef {
             name: "ticket_reply",
@@ -173,7 +188,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: false,
             idempotent: false,
             open_world: true,
-            schema: schema_of::<TicketReplyParams>(),
+            schema: action_schema(schema_of::<TicketReplyParams>(), &[]),
         },
         ToolDef {
             name: "ticket_task_write",
@@ -185,7 +200,10 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: false,
             idempotent: false,
             open_world: true,
-            schema: schema_of::<TicketTaskWriteParams>(),
+            schema: action_schema(
+                schema_of::<TicketTaskWriteParams>(),
+                &[("update", &["task_id"])],
+            ),
         },
         ToolDef {
             name: "ticket_task_delete",
@@ -196,7 +214,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: true,
             idempotent: true,
             open_world: true,
-            schema: schema_of::<TicketTaskDeleteParams>(),
+            schema: action_schema(schema_of::<TicketTaskDeleteParams>(), &[]),
         },
     ]
 }
@@ -232,6 +250,7 @@ impl TicketWriteAction {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TicketWriteParams {
     /// What to do: create, update, batch_update, add_requested_items, or
     /// update_requested_item.
@@ -267,6 +286,7 @@ pub struct TicketWriteParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BatchUpdateItem {
     /// Ticket ID.
     pub ticket_id: u64,
@@ -275,6 +295,7 @@ pub struct BatchUpdateItem {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TicketDeleteParams {
     /// Ticket ID.
     pub ticket_id: u64,
@@ -300,6 +321,7 @@ pub struct TicketNoteParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TicketNoteDeleteParams {
     /// Ticket ID the note belongs to.
     pub ticket_id: u64,
@@ -329,6 +351,7 @@ pub enum TicketTaskWriteAction {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TicketTaskWriteParams {
     /// What to do: create or update.
     pub action: TicketTaskWriteAction,
@@ -344,6 +367,7 @@ pub struct TicketTaskWriteParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TicketTaskDeleteParams {
     /// Ticket ID.
     pub ticket_id: u64,

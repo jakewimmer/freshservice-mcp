@@ -199,6 +199,13 @@ async fn irrelevant_arguments_are_rejected_without_dispatch() {
             json!({"action": "list", "ticket_id": 1, "task_id": 2}),
             "task_id",
         ),
+        // A typo'd wrapper key is an unknown field, rejected by the runtime
+        // exactly as the closed schema promises.
+        (
+            "ticket_read",
+            json!({"action": "get", "ticket_id": 1, "query_typo": "x"}),
+            "query_typo",
+        ),
     ] {
         let error = harness
             .call_tool(name, arguments)
@@ -211,6 +218,56 @@ async fn irrelevant_arguments_are_rejected_without_dispatch() {
     }
     assert_request_journal(&server, &[]).await;
     harness.shutdown().await;
+}
+
+#[test]
+fn wrapper_schemas_close_and_document_per_action_requireds() {
+    let def = all_tool_defs()
+        .into_iter()
+        .find(|def| def.name == "ticket_write")
+        .expect("ticket_write registered");
+    // The wrapper object is closed: unknown keys are a schema violation,
+    // matching the runtime's deny_unknown_fields.
+    assert_eq!(def.schema["additionalProperties"], json!(false));
+    // Method-specific required fields are expressed per action.
+    let branches = def.schema["allOf"].as_array().expect("per-action branches");
+    let requireds_for = |action: &str| -> Value {
+        branches
+            .iter()
+            .find(|branch| branch["if"]["properties"]["action"]["const"] == json!(action))
+            .unwrap_or_else(|| panic!("no branch for {action}"))["then"]["required"]
+            .clone()
+    };
+    assert_eq!(requireds_for("create"), json!(["fields"]));
+    assert_eq!(requireds_for("update"), json!(["fields", "ticket_id"]));
+    assert_eq!(requireds_for("batch_update"), json!(["tickets"]));
+    assert_eq!(
+        requireds_for("add_requested_items"),
+        json!(["ticket_id", "items"])
+    );
+    assert_eq!(
+        requireds_for("update_requested_item"),
+        json!(["ticket_id", "requested_item_id", "items"])
+    );
+    // The native field map stays open: no additionalProperties inside it.
+    let fields = &def.schema["properties"]["fields"];
+    assert!(
+        fields.get("additionalProperties").is_none()
+            || fields["additionalProperties"] != json!(false),
+        "native field maps must remain open"
+    );
+    // A read tool carries the same closure and its per-action requireds.
+    let def = all_tool_defs()
+        .into_iter()
+        .find(|def| def.name == "ticket_read")
+        .expect("ticket_read registered");
+    assert_eq!(def.schema["additionalProperties"], json!(false));
+    let branches = def.schema["allOf"].as_array().expect("per-action branches");
+    assert_eq!(
+        branches.len(),
+        4,
+        "get/filter/conversations/requested_items"
+    );
 }
 
 #[tokio::test]

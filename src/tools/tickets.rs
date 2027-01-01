@@ -18,8 +18,8 @@ use crate::error::Error;
 use crate::limits::MAX_ID;
 use crate::tools::projection::{compact_conversation, compact_ticket, detail_ticket, pagination};
 use crate::tools::{
-    ToolContext, ToolDef, check_argument_relevance, parse_args, schema_of, validate_page_params,
-    with_rate_limit,
+    ToolContext, ToolDef, action_schema, check_argument_relevance, parse_args, schema_of,
+    validate_page_params, with_rate_limit,
 };
 
 /// Documented `include` values accepted on the view-ticket endpoint.
@@ -85,6 +85,7 @@ impl TicketReadAction {
 
 /// Parameters for ticket_read. Which fields apply depends on `action`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TicketReadParams {
     /// What to read: list, get, filter, fields, conversations, or
     /// requested_items.
@@ -156,7 +157,15 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: false,
             idempotent: true,
             open_world: true,
-            schema: schema_of::<TicketReadParams>(),
+            schema: action_schema(
+                schema_of::<TicketReadParams>(),
+                &[
+                    ("get", &["ticket_id"]),
+                    ("filter", &["query"]),
+                    ("conversations", &["ticket_id"]),
+                    ("requested_items", &["ticket_id"]),
+                ],
+            ),
         },
         ToolDef {
             name: "ticket_task_read",
@@ -168,7 +177,10 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: false,
             idempotent: true,
             open_world: true,
-            schema: schema_of::<TicketTaskReadParams>(),
+            schema: action_schema(
+                schema_of::<TicketTaskReadParams>(),
+                &[("get", &["task_id"])],
+            ),
         },
         ToolDef {
             name: "ticket_attachment_download",
@@ -189,13 +201,14 @@ pub fn tool_defs() -> Vec<ToolDef> {
             destructive: false,
             idempotent: true,
             open_world: true,
-            schema: schema_of::<AttachmentDownloadParams>(),
+            schema: action_schema(schema_of::<AttachmentDownloadParams>(), &[]),
         },
     ]
 }
 
 /// Parameters for ticket_task_read.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TicketTaskReadParams {
     /// What to read: list or get.
     pub action: TicketTaskReadAction,
@@ -226,6 +239,7 @@ impl TicketTaskReadAction {
 
 /// Parameters for ticket_attachment_download.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AttachmentDownloadParams {
     /// Ticket ID the attachment belongs to.
     pub ticket_id: u64,

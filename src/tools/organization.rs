@@ -9,8 +9,8 @@ use serde_json::Value;
 use crate::error::Error;
 use crate::tools::projection::pagination;
 use crate::tools::{
-    ToolContext, ToolDef, check_argument_relevance, parse_args, schema_of, validate_page_params,
-    with_rate_limit,
+    ToolContext, ToolDef, action_schema, check_argument_relevance, parse_args, schema_of,
+    validate_page_params, with_rate_limit,
 };
 
 pub fn tool_defs() -> Vec<ToolDef> {
@@ -24,7 +24,10 @@ pub fn tool_defs() -> Vec<ToolDef> {
         destructive: false,
         idempotent: true,
         open_world: true,
-        schema: schema_of::<OrganizationReadParams>(),
+        schema: action_schema(
+            schema_of::<OrganizationReadParams>(),
+            &[("department", &["department_id"])],
+        ),
     }]
 }
 
@@ -51,6 +54,7 @@ impl OrganizationReadAction {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct OrganizationReadParams {
     /// What to read: workspaces, locations, departments (list), or
     /// department (get by ID).
