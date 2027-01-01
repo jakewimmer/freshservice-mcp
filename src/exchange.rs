@@ -1156,7 +1156,7 @@ mod tests {
             .expect("run mklink junction command");
         assert!(status.success(), "mklink /J must create the child junction");
 
-        let read = exchange.read_input("child-junction", 1024);
+        let read = exchange.read_input("child-junction.txt", 1024);
         assert!(
             matches!(read, Err(Error::ExchangeNotRegular { .. })),
             "reading a child junction must fail closed: {read:?}"

@@ -189,7 +189,29 @@ fn owned_handle_into_file(handle: OwnedHandle) -> File {
 /// the root must be a real directory so later handle-relative child opens
 /// cannot be redirected.
 pub(super) fn open_root(root: &Path) -> Result<OwnedHandle, Error> {
-    let wide = wide_path(root);
+    // A verbatim \\?\ prefix supports long paths (the operator directory may
+    // exceed MAX_PATH) and disables normalization; the final component is
+    // still opened without following reparse points via the flag below, so a
+    // junction root is caught by the attribute check.
+    let wide = {
+        let rendered = root.display().to_string().replace('/', "\\");
+        let verbatim = if let Some(rest) = rendered.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\?\UNC\{rest}")
+        } else if let Some(rest) = rendered.strip_prefix(r"\\?\") {
+            format!(r"\\?\{rest}")
+        } else if rendered.starts_with('\\') {
+            // Drive-relative or device form; open as given.
+            rendered
+        } else if root.is_absolute() {
+            format!(r"\\?\{rendered}")
+        } else {
+            rendered
+        };
+        verbatim
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
     // SAFETY: CreateFileW reads the NUL-terminated UTF-16 buffer for the
     // call duration only. The returned handle is either
     // INVALID_HANDLE_VALUE (checked immediately, before any other call
