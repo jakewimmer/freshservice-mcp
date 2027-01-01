@@ -1527,7 +1527,7 @@ async fn direct_put_patch_and_catalog_order_bodies_are_preserved() {
             json!({
                 "action": "add_requested_items",
                 "ticket_id": 21,
-                "items": {"requested_items": [{"service_item_id": 8, "quantity": 1}]}
+                "items": {"item_id": 8, "quantity": 1}
             }),
         )
         .await
@@ -1552,7 +1552,7 @@ async fn direct_put_patch_and_catalog_order_bodies_are_preserved() {
         json!({"name": "Updated Widget", "price": 99.99}),
         json!({"description": "Patched"}),
         json!({"quantity": 2, "requested_for": {"email": "x@y.test"}}),
-        json!({"requested_items": [{"service_item_id": 8, "quantity": 1}]}),
+        json!({"item_id": 8, "quantity": 1}),
         json!({"quantity": 3}),
     ];
     for (index, expected) in expected_bodies.iter().enumerate() {

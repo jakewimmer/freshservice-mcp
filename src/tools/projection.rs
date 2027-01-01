@@ -13,16 +13,16 @@ use serde_json::{Map, Value};
 
 use crate::sanitize::Secrets;
 
-/// Documented standard ticket status values (custom tenant statuses have
-/// their own numeric IDs and are passed through without a name).
+/// Documented standard ticket status values: the Freshservice v2 docs define
+/// 2 Open, 3 Pending, 4 Resolved, and 5 Closed, and nothing else. Custom
+/// tenant statuses have their own numeric IDs and are passed through without
+/// an invented name.
 pub fn status_name(status: i64) -> Option<&'static str> {
     match status {
         2 => Some("Open"),
         3 => Some("Pending"),
         4 => Some("Resolved"),
         5 => Some("Closed"),
-        6 => Some("Waiting for Customer"),
-        7 => Some("Waiting for Vendor"),
         _ => None,
     }
 }
@@ -149,18 +149,30 @@ pub fn compact_conversation(
     value
 }
 
-/// Pagination context appended to list outputs. Freshservice v2 returns bare
-/// pages without next links; a full page is conservatively reported as
-/// possibly having a continuation, never as a verified total (except where
-/// the upstream supplies `total`).
-pub fn pagination(page: u32, per_page: u32, items: usize, total: Option<i64>) -> Value {
+/// Pagination context appended to list outputs.
+///
+/// Continuation follows the documented upstream pagination contract: the
+/// Link response header advertises rel="next" when a next page exists, and
+/// the filter endpoint supplies a `total`. When the header definitively
+/// advertises a next page, that wins. A full page without the header stays a
+/// conservative, uncertain continuation (not every list view is documented
+/// to implement the header), and a partial page is a verified end. The
+/// next-page pointer is a page number only; upstream URLs are never exposed.
+pub fn pagination(
+    page: u32,
+    per_page: u32,
+    items: usize,
+    total: Option<i64>,
+    link_next: Option<bool>,
+) -> Value {
+    let more_pages = link_next == Some(true) || items == per_page as usize;
     let mut out = Map::new();
     out.insert("page".to_owned(), Value::from(page));
     out.insert("per_page".to_owned(), Value::from(per_page));
-    out.insert(
-        "more_pages".to_owned(),
-        Value::from(items == per_page as usize),
-    );
+    out.insert("more_pages".to_owned(), Value::from(more_pages));
+    if more_pages {
+        out.insert("next_page".to_owned(), Value::from(page + 1));
+    }
     if let Some(total) = total {
         out.insert("total".to_owned(), Value::from(total));
     }
@@ -270,11 +282,21 @@ mod tests {
 
     #[test]
     fn pagination_reports_conservative_continuation() {
-        let page = pagination(2, 30, 30, Some(100));
+        let page = pagination(2, 30, 30, Some(100), None);
         assert_eq!(page["more_pages"], json!(true));
         assert_eq!(page["total"], json!(100));
-        let last = pagination(4, 30, 12, None);
+        assert_eq!(page["next_page"], json!(3));
+        let last = pagination(4, 30, 12, None, None);
         assert_eq!(last["more_pages"], json!(false));
         assert!(last.get("total").is_none());
+        assert!(last.get("next_page").is_none());
+        // The documented Link header wins when it advertises a next page,
+        // even on a partial page; its absence never fakes an end on a full
+        // page.
+        let linked = pagination(1, 30, 7, None, Some(true));
+        assert_eq!(linked["more_pages"], json!(true));
+        assert_eq!(linked["next_page"], json!(2));
+        let full_without_link = pagination(1, 30, 30, None, Some(false));
+        assert_eq!(full_without_link["more_pages"], json!(true));
     }
 }

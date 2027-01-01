@@ -10,7 +10,11 @@ use serde_json::Value;
 
 use crate::error::Error;
 use crate::sanitize;
-use crate::tools::{ToolContext, ToolDef, parse_args, schema_of, validate_page_params};
+use crate::tools::projection::pagination;
+use crate::tools::{
+    ToolContext, ToolDef, check_argument_relevance, parse_args, schema_of, validate_page_params,
+    with_rate_limit,
+};
 
 pub fn tool_defs() -> Vec<ToolDef> {
     vec![
@@ -43,7 +47,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             category: crate::config::Category::People,
             description: "Read groups: list agent groups (GET /groups) or requester groups \
                  (GET /requester_groups), optionally filtered by workspace, or get one \
-                 agent group by ID.",
+                 group by ID from the selected collection.",
             read_only: true,
             destructive: false,
             idempotent: true,
@@ -53,10 +57,40 @@ pub fn tool_defs() -> Vec<ToolDef> {
     ]
 }
 
+/// What the people read tools can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum PeopleReadAction {
+    List,
+    Get,
+}
+
+impl PeopleReadAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            PeopleReadAction::List => "list",
+            PeopleReadAction::Get => "get",
+        }
+    }
+}
+
+/// Which group collection to address: agent groups (GET /groups) or
+/// requester groups (GET /requester_groups).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum GroupType {
+    #[serde(rename = "agent")]
+    Agent,
+    #[serde(rename = "requester")]
+    Requester,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RequesterReadParams {
     /// What to read: list or get.
-    pub action: String,
+    pub action: PeopleReadAction,
     /// Requester ID (get).
     #[serde(default)]
     pub requester_id: Option<u64>,
@@ -93,7 +127,7 @@ pub struct RequesterReadParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AgentReadParams {
     /// What to read: list or get.
-    pub action: String,
+    pub action: PeopleReadAction,
     /// Agent ID (get).
     #[serde(default)]
     pub agent_id: Option<u64>,
@@ -129,13 +163,13 @@ pub struct AgentReadParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GroupReadParams {
     /// What to read: list or get.
-    pub action: String,
+    pub action: PeopleReadAction,
     /// Which groups: agent (GET /groups) or requester (GET /requester_groups).
-    pub group_type: String,
+    pub group_type: GroupType,
     /// Workspace ID filter for the list.
     #[serde(default)]
     pub workspace_id: Option<u32>,
-    /// Group ID (get; agent groups only).
+    /// Group ID (get).
     #[serde(default)]
     pub group_id: Option<u64>,
     /// Page number, starting at 1.
@@ -221,8 +255,35 @@ fn list_query(
 
 async fn requester_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
     let params: RequesterReadParams = parse_args("requester_read", args, ctx.secrets)?;
-    match params.action.as_str() {
-        "list" => {
+    let set = [
+        ("requester_id", params.requester_id.is_some()),
+        ("email", params.email.is_some()),
+        ("work_phone_number", params.work_phone_number.is_some()),
+        ("mobile_phone_number", params.mobile_phone_number.is_some()),
+        ("external_id", params.external_id.is_some()),
+        ("active", params.active.is_some()),
+        ("query", params.query.is_some()),
+        ("include_agents", params.include_agents.is_some()),
+        ("page", params.page.is_some()),
+        ("per_page", params.per_page.is_some()),
+    ];
+    let allowed: &[&str] = match params.action {
+        PeopleReadAction::List => &[
+            "email",
+            "work_phone_number",
+            "mobile_phone_number",
+            "external_id",
+            "active",
+            "query",
+            "include_agents",
+            "page",
+            "per_page",
+        ],
+        PeopleReadAction::Get => &["requester_id"],
+    };
+    check_argument_relevance(&set, allowed, params.action.as_str())?;
+    match params.action {
+        PeopleReadAction::List => {
             let mut pairs: Vec<(String, String)> = Vec::new();
             if let Some(email) = &params.email {
                 pairs.push(("email".to_owned(), email.clone()));
@@ -246,7 +307,7 @@ async fn requester_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Resu
                 pairs.push(("query".to_owned(), prepare_native_query(raw)?));
             }
             let query = list_query(params.page, params.per_page, pairs)?;
-            let (value, _rate_limit) = ctx
+            let (value, rate_limit, link_next) = ctx
                 .client
                 .get_json(&["requesters"], &query, "requester list")
                 .await?;
@@ -258,33 +319,61 @@ async fn requester_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Resu
                         detail: "requester list response did not carry a requesters array"
                             .to_owned(),
                     })?;
-            Ok(serde_json::json!({
-                "requesters": requesters,
-                "count": requesters.len(),
-            }))
+            let (page, per_page) = validate_page_params(params.page, params.per_page)?;
+            Ok(with_rate_limit(
+                serde_json::json!({
+                    "requesters": requesters,
+                    "count": requesters.len(),
+                    "pagination": pagination(page, per_page, requesters.len(), None, Some(link_next)),
+                }),
+                rate_limit,
+            ))
         }
-        "get" => {
+        PeopleReadAction::Get => {
             let requester_id = params.requester_id.ok_or(Error::MissingParameter {
                 name: "requester_id",
             })?;
             check_id("requester_id", requester_id)?;
-            let (value, _rate_limit) = ctx
+            let (value, rate_limit, _link_next) = ctx
                 .client
                 .get_json(&["requesters", &requester_id.to_string()], &[], "requester")
                 .await?;
-            Ok(value)
+            Ok(with_rate_limit(value, rate_limit))
         }
-        other => Err(Error::InvalidParameter {
-            name: "action",
-            reason: format!("{other:?} is not one of list, get"),
-        }),
     }
 }
 
 async fn agent_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
     let params: AgentReadParams = parse_args("agent_read", args, ctx.secrets)?;
-    match params.action.as_str() {
-        "list" => {
+    let set = [
+        ("agent_id", params.agent_id.is_some()),
+        ("email", params.email.is_some()),
+        ("work_phone_number", params.work_phone_number.is_some()),
+        ("external_id", params.external_id.is_some()),
+        ("state", params.state.is_some()),
+        ("active", params.active.is_some()),
+        ("has_logged_in", params.has_logged_in.is_some()),
+        ("query", params.query.is_some()),
+        ("page", params.page.is_some()),
+        ("per_page", params.per_page.is_some()),
+    ];
+    let allowed: &[&str] = match params.action {
+        PeopleReadAction::List => &[
+            "email",
+            "work_phone_number",
+            "external_id",
+            "state",
+            "active",
+            "has_logged_in",
+            "query",
+            "page",
+            "per_page",
+        ],
+        PeopleReadAction::Get => &["agent_id"],
+    };
+    check_argument_relevance(&set, allowed, params.action.as_str())?;
+    match params.action {
+        PeopleReadAction::List => {
             let mut pairs: Vec<(String, String)> = Vec::new();
             if let Some(email) = &params.email {
                 pairs.push(("email".to_owned(), email.clone()));
@@ -314,7 +403,7 @@ async fn agent_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<V
                 pairs.push(("query".to_owned(), prepare_native_query(raw)?));
             }
             let query = list_query(params.page, params.per_page, pairs)?;
-            let (value, _rate_limit) = ctx
+            let (value, rate_limit, link_next) = ctx
                 .client
                 .get_json(&["agents"], &query, "agent list")
                 .await?;
@@ -324,77 +413,89 @@ async fn agent_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<V
                 .ok_or(Error::Schema {
                     detail: "agent list response did not carry an agents array".to_owned(),
                 })?;
-            Ok(serde_json::json!({"agents": agents, "count": agents.len()}))
+            let (page, per_page) = validate_page_params(params.page, params.per_page)?;
+            Ok(with_rate_limit(
+                serde_json::json!({
+                    "agents": agents,
+                    "count": agents.len(),
+                    "pagination": pagination(page, per_page, agents.len(), None, Some(link_next)),
+                }),
+                rate_limit,
+            ))
         }
-        "get" => {
+        PeopleReadAction::Get => {
             let agent_id = params
                 .agent_id
                 .ok_or(Error::MissingParameter { name: "agent_id" })?;
             check_id("agent_id", agent_id)?;
-            let (value, _rate_limit) = ctx
+            let (value, rate_limit, _link_next) = ctx
                 .client
                 .get_json(&["agents", &agent_id.to_string()], &[], "agent")
                 .await?;
-            Ok(value)
+            Ok(with_rate_limit(value, rate_limit))
         }
-        other => Err(Error::InvalidParameter {
-            name: "action",
-            reason: format!("{other:?} is not one of list, get"),
-        }),
     }
 }
 
 async fn group_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
     let params: GroupReadParams = parse_args("group_read", args, ctx.secrets)?;
-    let segments: Vec<String> = match params.group_type.as_str() {
-        "agent" => vec!["groups".to_owned()],
-        "requester" => vec!["requester_groups".to_owned()],
-        other => {
-            return Err(Error::InvalidParameter {
-                name: "group_type",
-                reason: format!("{other:?} is not agent or requester"),
-            });
-        }
+    let collection = match params.group_type {
+        GroupType::Agent => "groups",
+        GroupType::Requester => "requester_groups",
     };
-    match params.action.as_str() {
-        "list" => {
+    let set = [
+        ("workspace_id", params.workspace_id.is_some()),
+        ("group_id", params.group_id.is_some()),
+        ("page", params.page.is_some()),
+        ("per_page", params.per_page.is_some()),
+    ];
+    let allowed: &[&str] = match params.action {
+        PeopleReadAction::List => &["workspace_id", "page", "per_page"],
+        PeopleReadAction::Get => &["group_id"],
+    };
+    check_argument_relevance(&set, allowed, params.action.as_str())?;
+    match params.action {
+        PeopleReadAction::List => {
             let mut pairs: Vec<(String, String)> = Vec::new();
             if let Some(workspace) = params.workspace_id {
                 pairs.push(("workspace_id".to_owned(), workspace.to_string()));
             }
             let query = list_query(params.page, params.per_page, pairs)?;
-            let segment_refs: Vec<&str> = segments.iter().map(String::as_str).collect();
-            let (value, _rate_limit) = ctx
+            let (value, rate_limit, link_next) = ctx
                 .client
-                .get_json(&segment_refs, &query, "group list")
+                .get_json(&[collection], &query, "group list")
                 .await?;
-            let mut clean = value.clone();
-            sanitize::value(&mut clean, ctx.secrets);
-            Ok(clean)
-        }
-        "get" => {
-            if params.group_type != "agent" {
-                return Err(Error::InvalidParameter {
-                    name: "action",
-                    reason: "get is only documented for agent groups; list requester groups \
-                             and match by ID"
-                        .to_owned(),
-                });
+            let items = value
+                .get(collection)
+                .and_then(Value::as_array)
+                .map(|items| items.len())
+                .ok_or(Error::Schema {
+                    detail: format!("the group list response did not carry a {collection} array"),
+                })?;
+            let (page, per_page) = validate_page_params(params.page, params.per_page)?;
+            let mut clean = value;
+            if let Some(object) = clean.as_object_mut() {
+                object.insert(
+                    "pagination".to_owned(),
+                    pagination(page, per_page, items, None, Some(link_next)),
+                );
             }
+            sanitize::value(&mut clean, ctx.secrets);
+            Ok(with_rate_limit(clean, rate_limit))
+        }
+        PeopleReadAction::Get => {
+            // Both collections document the same {collection}/{id} detail
+            // shape; the route follows the selected group type.
             let group_id = params
                 .group_id
                 .ok_or(Error::MissingParameter { name: "group_id" })?;
             check_id("group_id", group_id)?;
-            let (value, _rate_limit) = ctx
+            let (value, rate_limit, _link_next) = ctx
                 .client
-                .get_json(&["groups", &group_id.to_string()], &[], "group")
+                .get_json(&[collection, &group_id.to_string()], &[], "group")
                 .await?;
-            Ok(value)
+            Ok(with_rate_limit(value, rate_limit))
         }
-        other => Err(Error::InvalidParameter {
-            name: "action",
-            reason: format!("{other:?} is not one of list, get"),
-        }),
     }
 }
 

@@ -469,6 +469,7 @@ mod tests {
             value,
             rate_limit: None,
             data_unavailable: None,
+            link_next: false,
         }
     }
 

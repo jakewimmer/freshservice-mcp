@@ -21,6 +21,7 @@ use std::collections::HashSet;
 
 use rmcp::model::JsonObject;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::config::Category;
 use crate::error::Error;
@@ -150,6 +151,56 @@ pub fn validate_page_params(page: Option<u32>, per_page: Option<u32>) -> Result<
         });
     }
     Ok((page, per_page))
+}
+
+/// Wrapper-level route/visibility argument validation: reject every argument
+/// the caller set that does not apply to the chosen action. An argument
+/// belonging to a different action must fail loudly, never be silently
+/// ignored; `set` pairs each parameter name with whether the caller supplied
+/// it, `allowed` lists the names the action consumes.
+pub fn check_argument_relevance(
+    set: &[(&'static str, bool)],
+    allowed: &[&str],
+    action: &str,
+) -> Result<(), Error> {
+    for (field, is_set) in set {
+        if *is_set && !allowed.contains(field) {
+            return Err(Error::InvalidParameter {
+                name: field,
+                reason: format!("{field} is not a valid argument for the {action} action"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Attach bounded upstream rate-limit metadata to a read output when the
+/// upstream supplied it. Absent headers leave the output untouched, and only
+/// the bounded numeric forms captured from the documented headers surface.
+pub fn with_rate_limit(mut out: Value, rate_limit: Option<crate::error::RateLimitInfo>) -> Value {
+    let Some(info) = rate_limit else {
+        return out;
+    };
+    let Some(object) = out.as_object_mut() else {
+        return out;
+    };
+    let mut rate = serde_json::Map::new();
+    if let Some(total) = info.total {
+        rate.insert("total".to_owned(), Value::from(total));
+    }
+    if let Some(remaining) = info.remaining {
+        rate.insert("remaining".to_owned(), Value::from(remaining));
+    }
+    if let Some(used) = info.used {
+        rate.insert("used".to_owned(), Value::from(used));
+    }
+    if let Some(retry_after) = info.retry_after {
+        rate.insert("retry_after".to_owned(), Value::from(retry_after));
+    }
+    if !rate.is_empty() {
+        object.insert("rate_limit".to_owned(), Value::Object(rate));
+    }
+    out
 }
 
 /// The full planned tool table. Order here is the canonical listing order.

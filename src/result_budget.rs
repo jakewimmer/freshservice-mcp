@@ -186,13 +186,22 @@ fn content_summary(value: &Value) -> Option<Value> {
     }
 }
 
-/// Extract the pagination context of a spilled value when present.
+/// Extract the pagination context of a spilled value when present. Wrapped
+/// list outputs nest their pagination object one level down; the nested keys
+/// surface in the receipt so a spilled page keeps its continuation context.
 fn pagination_context(value: &Value) -> Option<Value> {
     let object = value.as_object()?;
     let mut pagination = serde_json::Map::new();
     for key in PAGINATION_KEYS {
         if let Some(found) = object.get(key) {
             pagination.insert(key.to_owned(), found.clone());
+        }
+    }
+    if let Some(nested) = object.get("pagination").and_then(Value::as_object) {
+        for (key, found) in nested {
+            pagination
+                .entry(key.clone())
+                .or_insert_with(|| found.clone());
         }
     }
     if pagination.is_empty() {

@@ -37,6 +37,10 @@ pub struct ApiResponse {
     pub value: Option<Value>,
     pub rate_limit: Option<RateLimitInfo>,
     pub data_unavailable: Option<&'static str>,
+    /// Whether the documented Link response header advertised rel="next".
+    /// Only the boolean fact is retained; the header's target URL is never
+    /// kept, surfaced, or fetched.
+    pub link_next: bool,
 }
 
 impl ApiResponse {
@@ -194,12 +198,15 @@ impl TenantClient {
     }
 
     /// Perform one bounded JSON GET against a fixed path.
+    ///
+    /// Returns the parsed value, the bounded upstream rate-limit metadata,
+    /// and whether the documented Link header advertised rel="next".
     pub async fn get_json(
         &self,
         segments: &[&str],
         query: &[(String, String)],
         not_found_kind: &'static str,
-    ) -> Result<(Value, Option<RateLimitInfo>), Error> {
+    ) -> Result<(Value, Option<RateLimitInfo>, bool), Error> {
         let url = self.build_url(segments, query)?;
         let api = self.execute(Method::GET, url, None).await?;
         if api.status == 404 {
@@ -209,7 +216,7 @@ impl TenantClient {
         }
         if api.status == 200 {
             let value = api.value.ok_or(Error::MalformedJson)?;
-            return Ok((value, api.rate_limit));
+            return Ok((value, api.rate_limit, api.link_next));
         }
         Err(rejection_error(api.status, api.value))
     }
@@ -360,11 +367,15 @@ impl TenantClient {
         rate_limit: Option<RateLimitInfo>,
         remaining: Duration,
     ) -> Result<ApiResponse, Error> {
+        // Captured before the body read consumes the response: only the
+        // documented rel="next" boolean is kept, never the header's URL.
+        let link_next = link_next(response.headers());
         let unavailable = |reason: &'static str, rate_limit: Option<RateLimitInfo>| ApiResponse {
             status,
             value: None,
             rate_limit,
             data_unavailable: Some(reason),
+            link_next,
         };
         let bytes = match tokio::time::timeout(
             remaining,
@@ -409,6 +420,7 @@ impl TenantClient {
             value,
             rate_limit,
             data_unavailable: None,
+            link_next,
         })
     }
 
@@ -599,6 +611,29 @@ fn validate_query_name(name: &str) -> Result<(), Error> {
 /// v2 header names; HTTP-date retry-after and malformed values are omitted so
 /// hostile text cannot reach errors, and missing values imply nothing about
 /// the remaining budget.
+/// Longest Link header value inspected for the rel="next" marker.
+const MAX_LINK_HEADER_LEN: usize = 2048;
+
+/// Bounded rel="next" detection from the documented Link response header.
+///
+/// The header value is only inspected for the documented rel parameter; the
+/// target URL is never retained, surfaced, or fetched. A missing, oversized,
+/// or non-UTF-8 header is treated as absent so hostile values can never shape
+/// behavior beyond the next-page boolean.
+fn link_next(headers: &HeaderMap) -> bool {
+    let Some(value) = headers.get("link") else {
+        return false;
+    };
+    let Ok(text) = value.to_str() else {
+        return false;
+    };
+    if text.len() > MAX_LINK_HEADER_LEN {
+        return false;
+    }
+    let lowered = text.to_ascii_lowercase();
+    lowered.contains("rel=\"next\"") || lowered.contains("rel=next")
+}
+
 pub fn rate_limit_from(headers: &HeaderMap) -> Option<RateLimitInfo> {
     let value = |name: &str, max_len: usize| {
         headers
@@ -821,6 +856,7 @@ mod tests {
             value: None,
             rate_limit: None,
             data_unavailable: None,
+            link_next: false,
         };
         assert!(!ok.is_item_level_rejection());
         for status in [400, 404, 409, 422] {
@@ -829,6 +865,7 @@ mod tests {
                 value: None,
                 rate_limit: None,
                 data_unavailable: None,
+                link_next: false,
             };
             assert!(rejected.is_item_level_rejection(), "HTTP {status}");
         }

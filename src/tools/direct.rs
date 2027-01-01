@@ -14,13 +14,26 @@ use serde_json::Value;
 use crate::error::Error;
 use crate::identifiers::validate_path_segment;
 use crate::limits::MAX_QUERY_PAIRS;
-use crate::tools::{ToolContext, ToolDef, parse_args, schema_of};
+use crate::tools::{ToolContext, ToolDef, parse_args, schema_of, with_rate_limit};
+
+/// HTTP methods api_write accepts; the input schema documents these as a
+/// closed enum (DELETE is a separate tool).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[schemars(inline)]
+pub enum ApiWriteMethod {
+    #[serde(rename = "POST")]
+    Post,
+    #[serde(rename = "PUT")]
+    Put,
+    #[serde(rename = "PATCH")]
+    Patch,
+}
 
 /// Parameters for api_write.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ApiWriteParams {
     /// HTTP method: POST, PUT, or PATCH only.
-    pub method: String,
+    pub method: ApiWriteMethod,
     /// Tenant-relative path under /api/v2.
     pub path: String,
     /// JSON request body (object), placed exactly as provided.
@@ -180,14 +193,16 @@ async fn api_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Val
         .iter()
         .map(|pair| (pair.name.clone(), pair.value.clone()))
         .collect::<Vec<_>>();
-    let (value, _rate_limit) = ctx.client.get_json(&segments, &query, "resource").await?;
+    let (value, rate_limit, _link_next) =
+        ctx.client.get_json(&segments, &query, "resource").await?;
     // Native JSON, with the centralized redactions: signed attachment
     // links, cloud-file references, marker URLs, and secret material never
     // appear in results or spill files, whatever the upstream returned.
-    // Structure is otherwise untouched.
+    // Structure is otherwise untouched; bounded upstream rate-limit
+    // metadata is added when the upstream supplied it.
     let mut clean = value;
     crate::sanitize::value(&mut clean, ctx.secrets);
-    Ok(clean)
+    Ok(with_rate_limit(clean, rate_limit))
 }
 
 /// Resolve an api_write/api_delete path (shared validation with api_read).
@@ -197,16 +212,10 @@ fn write_segments(path: &str) -> Result<Vec<&str>, Error> {
 
 async fn api_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
     let params: ApiWriteParams = parse_args("api_write", args, ctx.secrets)?;
-    let method = match params.method.to_ascii_uppercase().as_str() {
-        "POST" => reqwest::Method::POST,
-        "PUT" => reqwest::Method::PUT,
-        "PATCH" => reqwest::Method::PATCH,
-        other => {
-            return Err(Error::InvalidParameter {
-                name: "method",
-                reason: format!("{other:?} is not POST, PUT, or PATCH; use api_delete for DELETE"),
-            });
-        }
+    let method = match params.method {
+        ApiWriteMethod::Post => reqwest::Method::POST,
+        ApiWriteMethod::Put => reqwest::Method::PUT,
+        ApiWriteMethod::Patch => reqwest::Method::PATCH,
     };
     let segments = write_segments(&params.path)?;
     if !params.body.is_object() {

@@ -64,7 +64,7 @@ async fn journal_catches_unexpected_requests() {
 
     let api_base: reqwest::Url = format!("{}/api/v2", server.uri()).parse().unwrap();
     let client = in_process_client(api_base);
-    let (value, _) = client
+    let (value, _, _) = client
         .get_json(&["tickets"], &[], "ticket list")
         .await
         .unwrap_or_else(|e| panic!("expected call must succeed: {e}"));

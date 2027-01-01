@@ -459,7 +459,7 @@ async fn requested_items_use_collection_post_and_instance_put() {
             json!({
                 "action": "add_requested_items",
                 "ticket_id": 21,
-                "items": {"requested_items": [{"service_item_id": 8, "quantity": 1}]}
+                "items": {"item_id": 8, "quantity": 1}
             }),
         )
         .await

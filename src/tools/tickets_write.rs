@@ -25,7 +25,7 @@ use serde_json::{Map, Value};
 use crate::error::Error;
 use crate::limits::{BINARY_AGGREGATE_LIMIT, INLINE_ATTACHMENT_LIMIT, MAX_BATCH_ITEMS};
 use crate::tools::receipt;
-use crate::tools::{ToolContext, ToolDef, parse_args, schema_of};
+use crate::tools::{ToolContext, ToolDef, check_argument_relevance, parse_args, schema_of};
 
 /// One attachment for a note or reply: inline base64 bytes or a file inside
 /// the exchange directory.
@@ -107,12 +107,15 @@ pub fn tool_defs() -> Vec<ToolDef> {
             category: crate::config::Category::Tickets,
             description: "Create a ticket, apply a partial update (only provided fields are sent), \
                  batch-update up to 25 tickets in order with per-item receipts, or add or \
-                 update requested items on a service request (add posts the collection; \
-                 update PUTs the instance addressed by requested_item_id, never the catalog \
-                 item ID). Batch rules: all inputs are prevalidated before any dispatch; \
-                 items execute in order; continue_on_error (default true) applies only to \
-                 item-level rejections — auth, permission, throttling, systemic, and \
-                 uncertain outcomes always stop; no rollback and no replay.",
+                 update requested items on a service request. Add requires item_id (the \
+                 catalog item's DISPLAY ID) with optional quantity and the item's required \
+                 form fields as custom_fields; update PUTs the instance addressed by \
+                 requested_item_id, never the catalog item ID; upstream requires remarks \
+                 when cancelling a requested item. Batch rules: all inputs are prevalidated \
+                 before any dispatch; items execute in order; continue_on_error (default \
+                 true) applies only to item-level rejections — auth, permission, \
+                 throttling, systemic, and uncertain outcomes always stop; no rollback and \
+                 no replay.",
             read_only: false,
             destructive: false,
             idempotent: false,
@@ -200,11 +203,39 @@ pub fn tool_defs() -> Vec<ToolDef> {
 
 // -- parameter types ---------------------------------------------------------
 
+/// What ticket_write can do; the input schema documents these as a closed
+/// enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum TicketWriteAction {
+    Create,
+    Update,
+    #[serde(rename = "batch_update")]
+    BatchUpdate,
+    #[serde(rename = "add_requested_items")]
+    AddRequestedItems,
+    #[serde(rename = "update_requested_item")]
+    UpdateRequestedItem,
+}
+
+impl TicketWriteAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            TicketWriteAction::Create => "create",
+            TicketWriteAction::Update => "update",
+            TicketWriteAction::BatchUpdate => "batch_update",
+            TicketWriteAction::AddRequestedItems => "add_requested_items",
+            TicketWriteAction::UpdateRequestedItem => "update_requested_item",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TicketWriteParams {
     /// What to do: create, update, batch_update, add_requested_items, or
     /// update_requested_item.
-    pub action: String,
+    pub action: TicketWriteAction,
     /// create: the ticket fields (subject required upstream).
     #[serde(default)]
     pub fields: Option<Value>,
@@ -218,6 +249,10 @@ pub struct TicketWriteParams {
     #[serde(default)]
     pub requested_item_id: Option<u64>,
     /// add_requested_items/update_requested_item: the item payload(s).
+    ///
+    /// add: one object with item_id (the catalog item's display ID),
+    /// optional quantity (whole number > 0), and custom_fields for the
+    /// item's required form fields.
     #[serde(default)]
     pub items: Option<Value>,
     /// batch_update: continue past item-level rejections (default true).
@@ -284,16 +319,27 @@ pub struct TicketReplyParams {
     pub attachments: Vec<AttachmentInput>,
 }
 
+/// What ticket_task_write can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum TicketTaskWriteAction {
+    Create,
+    Update,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TicketTaskWriteParams {
     /// What to do: create or update.
-    pub action: String,
+    pub action: TicketTaskWriteAction,
     /// Ticket ID.
     pub ticket_id: u64,
     /// Task ID (update).
     #[serde(default)]
     pub task_id: Option<u64>,
-    /// Task fields (title required on create; partial on update).
+    /// Task fields, placed as provided. The upstream documents no
+    /// unconditionally mandatory field for ticket-task creation; partial
+    /// updates send only the provided fields.
     pub fields: Value,
 }
 
@@ -346,10 +392,34 @@ pub(crate) fn require_object(
     })
 }
 
+/// Wrapper-level argument relevance for ticket_write: an argument belonging
+/// to a different action than the one submitted is rejected before any
+/// dispatch, never silently ignored.
+fn ensure_relevant(params: &TicketWriteParams) -> Result<(), Error> {
+    let set = [
+        ("fields", params.fields.is_some()),
+        ("ticket_id", params.ticket_id.is_some()),
+        ("tickets", params.tickets.is_some()),
+        ("requested_item_id", params.requested_item_id.is_some()),
+        ("items", params.items.is_some()),
+        ("continue_on_error", params.continue_on_error.is_some()),
+        ("workspace_id", params.workspace_id.is_some()),
+    ];
+    let allowed: &[&str] = match params.action {
+        TicketWriteAction::Create => &["fields", "workspace_id"],
+        TicketWriteAction::Update => &["fields", "ticket_id"],
+        TicketWriteAction::BatchUpdate => &["tickets", "continue_on_error"],
+        TicketWriteAction::AddRequestedItems => &["ticket_id", "items"],
+        TicketWriteAction::UpdateRequestedItem => &["ticket_id", "requested_item_id", "items"],
+    };
+    check_argument_relevance(&set, allowed, params.action.as_str())
+}
+
 async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
     let params: TicketWriteParams = parse_args("ticket_write", args, ctx.secrets)?;
-    match params.action.as_str() {
-        "create" => {
+    ensure_relevant(&params)?;
+    match params.action {
+        TicketWriteAction::Create => {
             let fields = require_object(
                 params
                     .fields
@@ -389,7 +459,7 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                 .await;
             receipt::single_receipt("create ticket", response, ctx.budget, ctx.secrets)
         }
-        "update" => {
+        TicketWriteAction::Update => {
             let ticket_id = params
                 .ticket_id
                 .ok_or(Error::MissingParameter { name: "ticket_id" })?;
@@ -413,7 +483,7 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                 .await;
             receipt::single_receipt("update ticket", response, ctx.budget, ctx.secrets)
         }
-        "batch_update" => {
+        TicketWriteAction::BatchUpdate => {
             let items = params.tickets.unwrap_or_default();
             if items.is_empty() {
                 return Err(Error::MissingParameter { name: "tickets" });
@@ -458,7 +528,7 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
             let receipts = receipt::finalize_receipts(receipts, &ids);
             Ok(receipt::batch_receipts(&receipts, ids.len(), ctx.budget))
         }
-        "add_requested_items" => {
+        TicketWriteAction::AddRequestedItems => {
             let ticket_id = params
                 .ticket_id
                 .ok_or(Error::MissingParameter { name: "ticket_id" })?;
@@ -467,6 +537,30 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                 .items
                 .ok_or(Error::MissingParameter { name: "items" })?;
             require_object(&items, "ticket_write add_requested_items")?;
+            // Documented add-operation requirements: item_id (the catalog
+            // item's display ID) is mandatory, and quantity is optional but
+            // must be a whole number greater than 0 when supplied. Required
+            // form fields belong in the item's custom_fields map and cannot
+            // be validated here without the item's form definition.
+            let item_id =
+                items
+                    .get("item_id")
+                    .and_then(Value::as_u64)
+                    .ok_or(Error::InvalidParameter {
+                        name: "items.item_id",
+                        reason: "adding a requested item requires item_id: the catalog item's \
+                             numeric display ID"
+                            .to_owned(),
+                    })?;
+            check_id("items.item_id", item_id)?;
+            if let Some(quantity) = items.get("quantity")
+                && !quantity.as_u64().is_some_and(|q| q > 0)
+            {
+                return Err(Error::InvalidParameter {
+                    name: "items.quantity",
+                    reason: "quantity must be a whole number greater than 0".to_owned(),
+                });
+            }
             let response = ctx
                 .client
                 .send_json(
@@ -478,7 +572,7 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                 .await;
             receipt::single_receipt("add requested items", response, ctx.budget, ctx.secrets)
         }
-        "update_requested_item" => {
+        TicketWriteAction::UpdateRequestedItem => {
             let ticket_id = params
                 .ticket_id
                 .ok_or(Error::MissingParameter { name: "ticket_id" })?;
@@ -509,12 +603,6 @@ async fn ticket_write(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                 .await;
             receipt::single_receipt("update requested item", response, ctx.budget, ctx.secrets)
         }
-        other => Err(Error::InvalidParameter {
-            name: "action",
-            reason: format!(
-                "{other:?} is not one of create, update, batch_update, add_requested_items, update_requested_item"
-            ),
-        }),
     }
 }
 
@@ -637,7 +725,7 @@ async fn ticket_note_delete(
     const PER_PAGE: u32 = 100;
     let mut matches: Vec<Value> = Vec::new();
     loop {
-        let (value, _rate_limit) = ctx
+        let (value, _rate_limit, _link_next) = ctx
             .client
             .get_json(
                 &["tickets", &params.ticket_id.to_string(), "conversations"],
@@ -758,8 +846,21 @@ async fn ticket_task_write(
     let params: TicketTaskWriteParams = parse_args("ticket_task_write", args, ctx.secrets)?;
     check_id("ticket_id", params.ticket_id)?;
     let fields = require_object(&params.fields, "ticket_task_write")?;
-    match params.action.as_str() {
-        "create" => {
+    // task_id belongs to the update action only.
+    let allowed: &[&str] = match params.action {
+        TicketTaskWriteAction::Create => &[],
+        TicketTaskWriteAction::Update => &["task_id"],
+    };
+    check_argument_relevance(
+        &[("task_id", params.task_id.is_some())],
+        allowed,
+        match params.action {
+            TicketTaskWriteAction::Create => "create",
+            TicketTaskWriteAction::Update => "update",
+        },
+    )?;
+    match params.action {
+        TicketTaskWriteAction::Create => {
             let response = ctx
                 .client
                 .send_json(
@@ -771,7 +872,7 @@ async fn ticket_task_write(
                 .await;
             receipt::single_receipt("create task", response, ctx.budget, ctx.secrets)
         }
-        "update" => {
+        TicketTaskWriteAction::Update => {
             let task_id = params
                 .task_id
                 .ok_or(Error::MissingParameter { name: "task_id" })?;
@@ -792,10 +893,6 @@ async fn ticket_task_write(
                 .await;
             receipt::single_receipt("update task", response, ctx.budget, ctx.secrets)
         }
-        other => Err(Error::InvalidParameter {
-            name: "action",
-            reason: format!("{other:?} is not one of create, update"),
-        }),
     }
 }
 

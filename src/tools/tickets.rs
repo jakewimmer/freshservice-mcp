@@ -17,7 +17,10 @@ use serde_json::Value;
 use crate::error::Error;
 use crate::limits::MAX_ID;
 use crate::tools::projection::{compact_conversation, compact_ticket, detail_ticket, pagination};
-use crate::tools::{ToolContext, ToolDef, parse_args, schema_of, validate_page_params};
+use crate::tools::{
+    ToolContext, ToolDef, check_argument_relevance, parse_args, schema_of, validate_page_params,
+    with_rate_limit,
+};
 
 /// Documented `include` values accepted on the view-ticket endpoint.
 const TICKET_INCLUDES: [&str; 12] = [
@@ -52,12 +55,40 @@ struct ResolvedAttachment {
     source: BytesSource,
 }
 
+/// What ticket_read can read; the input schema documents these as a closed
+/// enum so agents discover the exact choices from tools/list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum TicketReadAction {
+    List,
+    Get,
+    Filter,
+    Fields,
+    Conversations,
+    #[serde(rename = "requested_items")]
+    RequestedItems,
+}
+
+impl TicketReadAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            TicketReadAction::List => "list",
+            TicketReadAction::Get => "get",
+            TicketReadAction::Filter => "filter",
+            TicketReadAction::Fields => "fields",
+            TicketReadAction::Conversations => "conversations",
+            TicketReadAction::RequestedItems => "requested_items",
+        }
+    }
+}
+
 /// Parameters for ticket_read. Which fields apply depends on `action`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TicketReadParams {
     /// What to read: list, get, filter, fields, conversations, or
     /// requested_items.
-    pub action: String,
+    pub action: TicketReadAction,
     /// Ticket ID (get, conversations, requested_items).
     #[serde(default)]
     pub ticket_id: Option<u64>,
@@ -167,12 +198,30 @@ pub fn tool_defs() -> Vec<ToolDef> {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TicketTaskReadParams {
     /// What to read: list or get.
-    pub action: String,
+    pub action: TicketTaskReadAction,
     /// Ticket ID.
     pub ticket_id: u64,
     /// Task ID (get).
     #[serde(default)]
     pub task_id: Option<u64>,
+}
+
+/// What ticket_task_read can read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum TicketTaskReadAction {
+    List,
+    Get,
+}
+
+impl TicketTaskReadAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            TicketTaskReadAction::List => "list",
+            TicketTaskReadAction::Get => "get",
+        }
+    }
 }
 
 /// Parameters for ticket_attachment_download.
@@ -309,10 +358,60 @@ fn validate_order_by(raw: &str) -> Result<(), Error> {
     }
 }
 
+/// Wrapper-level argument relevance: an argument belonging to a different
+/// action than the one submitted is rejected before any dispatch, never
+/// silently ignored.
+fn ensure_relevant(params: &TicketReadParams) -> Result<(), Error> {
+    let set = [
+        ("ticket_id", params.ticket_id.is_some()),
+        ("requester_id", params.requester_id.is_some()),
+        ("email", params.email.is_some()),
+        ("updated_since", params.updated_since.is_some()),
+        ("ticket_type", params.ticket_type.is_some()),
+        ("workspace_id", params.workspace_id.is_some()),
+        ("order_type", params.order_type.is_some()),
+        ("page", params.page.is_some()),
+        ("per_page", params.per_page.is_some()),
+        ("include", params.include.is_some()),
+        ("include_description", params.include_description.is_some()),
+        ("query", params.query.is_some()),
+        ("order_by", params.order_by.is_some()),
+        ("include_body_html", params.include_body_html.is_some()),
+    ];
+    let allowed: &[&str] = match params.action {
+        TicketReadAction::List => &[
+            "requester_id",
+            "email",
+            "updated_since",
+            "ticket_type",
+            "workspace_id",
+            "order_type",
+            "page",
+            "per_page",
+        ],
+        TicketReadAction::Get => &["ticket_id", "include", "include_description"],
+        TicketReadAction::Filter => &["query", "page", "per_page", "workspace_id"],
+        TicketReadAction::Fields => &["workspace_id"],
+        TicketReadAction::Conversations => &[
+            "ticket_id",
+            "order_by",
+            "order_type",
+            "page",
+            "per_page",
+            "include_body_html",
+        ],
+        TicketReadAction::RequestedItems => {
+            &["ticket_id", "order_by", "order_type", "page", "per_page"]
+        }
+    };
+    check_argument_relevance(&set, allowed, params.action.as_str())
+}
+
 async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
     let params: TicketReadParams = parse_args("ticket_read", args, ctx.secrets)?;
-    match params.action.as_str() {
-        "list" => {
+    ensure_relevant(&params)?;
+    match params.action {
+        TicketReadAction::List => {
             let (page, per_page) = validate_page_params(params.page, params.per_page)?;
             let mut query: Vec<(String, String)> = vec![
                 ("page".to_owned(), page.to_string()),
@@ -344,7 +443,7 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
             if let Some(workspace) = effective_workspace(ctx, params.workspace_id) {
                 query.push(("workspace_id".to_owned(), workspace.to_string()));
             }
-            let (value, _rate_limit) = ctx
+            let (value, rate_limit, link_next) = ctx
                 .client
                 .get_json(&["tickets"], &query, "ticket list")
                 .await?;
@@ -359,12 +458,15 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
                 .filter_map(Value::as_object)
                 .map(|record| compact_ticket(record, ctx.secrets))
                 .collect();
-            Ok(serde_json::json!({
-                "tickets": projected,
-                "pagination": pagination(page, per_page, projected.len(), None),
-            }))
+            Ok(with_rate_limit(
+                serde_json::json!({
+                    "tickets": projected,
+                    "pagination": pagination(page, per_page, projected.len(), None, Some(link_next)),
+                }),
+                rate_limit,
+            ))
         }
-        "get" => {
+        TicketReadAction::Get => {
             let ticket_id = params
                 .ticket_id
                 .ok_or(Error::MissingParameter { name: "ticket_id" })?;
@@ -373,7 +475,7 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
             let query = includes
                 .map(|include| vec![("include".to_owned(), include)])
                 .unwrap_or_default();
-            let (value, _rate_limit) = ctx
+            let (value, rate_limit, _link_next) = ctx
                 .client
                 .get_json(&["tickets", &ticket_id.to_string()], &query, "ticket")
                 .await?;
@@ -384,11 +486,14 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
                     detail: "ticket response did not carry a ticket object".to_owned(),
                 })?;
             let include_description = params.include_description.unwrap_or(false);
-            Ok(serde_json::json!({
-                "ticket": detail_ticket(ticket, include_description, ctx.secrets),
-            }))
+            Ok(with_rate_limit(
+                serde_json::json!({
+                    "ticket": detail_ticket(ticket, include_description, ctx.secrets),
+                }),
+                rate_limit,
+            ))
         }
-        "filter" => {
+        TicketReadAction::Filter => {
             let raw = params
                 .query
                 .as_deref()
@@ -401,7 +506,7 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
             if let Some(workspace) = effective_workspace(ctx, params.workspace_id) {
                 query.push(("workspace_id".to_owned(), workspace.to_string()));
             }
-            let (value, _rate_limit) = ctx
+            let (value, rate_limit, link_next) = ctx
                 .client
                 .get_json(&["tickets", "filter"], &query, "ticket filter")
                 .await?;
@@ -417,17 +522,20 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
                 .filter_map(Value::as_object)
                 .map(|record| compact_ticket(record, ctx.secrets))
                 .collect();
-            Ok(serde_json::json!({
-                "tickets": projected,
-                "pagination": pagination(page, per_page, projected.len(), total),
-            }))
+            Ok(with_rate_limit(
+                serde_json::json!({
+                    "tickets": projected,
+                    "pagination": pagination(page, per_page, projected.len(), total, Some(link_next)),
+                }),
+                rate_limit,
+            ))
         }
-        "fields" => {
+        TicketReadAction::Fields => {
             let mut query: Vec<(String, String)> = Vec::new();
             if let Some(workspace) = effective_workspace(ctx, params.workspace_id) {
                 query.push(("workspace_id".to_owned(), workspace.to_string()));
             }
-            let (value, _rate_limit) = ctx
+            let (value, rate_limit, _link_next) = ctx
                 .client
                 .get_json(&["ticket_form_fields"], &query, "ticket fields")
                 .await?;
@@ -435,12 +543,15 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
             let fields = value.as_array().ok_or(Error::Schema {
                 detail: "ticket fields response was not an array".to_owned(),
             })?;
-            Ok(serde_json::json!({
-                "fields": fields,
-                "count": fields.len(),
-            }))
+            Ok(with_rate_limit(
+                serde_json::json!({
+                    "fields": fields,
+                    "count": fields.len(),
+                }),
+                rate_limit,
+            ))
         }
-        "conversations" => {
+        TicketReadAction::Conversations => {
             let ticket_id = params
                 .ticket_id
                 .ok_or(Error::MissingParameter { name: "ticket_id" })?;
@@ -458,7 +569,7 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
                 validate_order_type(order_type)?;
                 query.push(("order_type".to_owned(), order_type.clone()));
             }
-            let (value, _rate_limit) = ctx
+            let (value, rate_limit, link_next) = ctx
                 .client
                 .get_json(
                     &["tickets", &ticket_id.to_string(), "conversations"],
@@ -480,12 +591,15 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
                 .filter_map(Value::as_object)
                 .map(|record| compact_conversation(record, include_body_html, ctx.secrets))
                 .collect();
-            Ok(serde_json::json!({
-                "conversations": projected,
-                "pagination": pagination(page, per_page, projected.len(), None),
-            }))
+            Ok(with_rate_limit(
+                serde_json::json!({
+                    "conversations": projected,
+                    "pagination": pagination(page, per_page, projected.len(), None, Some(link_next)),
+                }),
+                rate_limit,
+            ))
         }
-        "requested_items" => {
+        TicketReadAction::RequestedItems => {
             let ticket_id = params
                 .ticket_id
                 .ok_or(Error::MissingParameter { name: "ticket_id" })?;
@@ -503,7 +617,7 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
                 validate_order_type(order_type)?;
                 query.push(("order_type".to_owned(), order_type.clone()));
             }
-            let (value, _rate_limit) = ctx
+            let (value, rate_limit, link_next) = ctx
                 .client
                 .get_json(
                     &["tickets", &ticket_id.to_string(), "requested_items"],
@@ -526,26 +640,33 @@ async fn ticket_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<
                     clean
                 })
                 .collect();
-            Ok(serde_json::json!({
-                "requested_items": projected,
-                "pagination": pagination(page, per_page, projected.len(), None),
-            }))
+            Ok(with_rate_limit(
+                serde_json::json!({
+                    "requested_items": projected,
+                    "pagination": pagination(page, per_page, projected.len(), None, Some(link_next)),
+                }),
+                rate_limit,
+            ))
         }
-        other => Err(Error::InvalidParameter {
-            name: "action",
-            reason: format!(
-                "{other:?} is not one of list, get, filter, fields, conversations, requested_items"
-            ),
-        }),
     }
 }
 
 async fn ticket_task_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
     let params: TicketTaskReadParams = parse_args("ticket_task_read", args, ctx.secrets)?;
     check_id("ticket_id", params.ticket_id)?;
-    match params.action.as_str() {
-        "list" => {
-            let (value, _rate_limit) = ctx
+    // task_id belongs to the get action only.
+    let allowed: &[&str] = match params.action {
+        TicketTaskReadAction::List => &[],
+        TicketTaskReadAction::Get => &["task_id"],
+    };
+    check_argument_relevance(
+        &[("task_id", params.task_id.is_some())],
+        allowed,
+        params.action.as_str(),
+    )?;
+    match params.action {
+        TicketTaskReadAction::List => {
+            let (value, rate_limit, _link_next) = ctx
                 .client
                 .get_json(
                     &["tickets", &params.ticket_id.to_string(), "tasks"],
@@ -559,14 +680,17 @@ async fn ticket_task_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Re
                 .ok_or(Error::Schema {
                     detail: "tasks response did not carry a tasks array".to_owned(),
                 })?;
-            Ok(serde_json::json!({"tasks": tasks, "count": tasks.len()}))
+            Ok(with_rate_limit(
+                serde_json::json!({"tasks": tasks, "count": tasks.len()}),
+                rate_limit,
+            ))
         }
-        "get" => {
+        TicketTaskReadAction::Get => {
             let task_id = params
                 .task_id
                 .ok_or(Error::MissingParameter { name: "task_id" })?;
             check_id("task_id", task_id)?;
-            let (value, _rate_limit) = ctx
+            let (value, rate_limit, _link_next) = ctx
                 .client
                 .get_json(
                     &[
@@ -582,12 +706,11 @@ async fn ticket_task_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Re
             let task = value.get("task").ok_or(Error::Schema {
                 detail: "task response did not carry a task object".to_owned(),
             })?;
-            Ok(serde_json::json!({"task": task}))
+            Ok(with_rate_limit(
+                serde_json::json!({"task": task}),
+                rate_limit,
+            ))
         }
-        other => Err(Error::InvalidParameter {
-            name: "action",
-            reason: format!("{other:?} is not one of list, get"),
-        }),
     }
 }
 
@@ -609,7 +732,7 @@ async fn resolve_attachment(
             let mut page = 1u32;
             const PER_PAGE: u32 = 100;
             loop {
-                let (value, _rate_limit) = ctx
+                let (value, _rate_limit, _link_next) = ctx
                     .client
                     .get_json(
                         &["tickets", &ticket_id.to_string(), "conversations"],
@@ -654,7 +777,7 @@ async fn resolve_attachment(
             })
         }
         None => {
-            let (value, _rate_limit) = ctx
+            let (value, _rate_limit, _link_next) = ctx
                 .client
                 .get_json(
                     &["tickets", &ticket_id.to_string()],

@@ -9,8 +9,12 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::Error;
+use crate::tools::projection::pagination;
 use crate::tools::tickets_write::require_object;
-use crate::tools::{ToolContext, ToolDef, parse_args, schema_of, validate_page_params};
+use crate::tools::{
+    ToolContext, ToolDef, check_argument_relevance, parse_args, schema_of, validate_page_params,
+    with_rate_limit,
+};
 
 pub fn tool_defs() -> Vec<ToolDef> {
     vec![
@@ -44,10 +48,19 @@ pub fn tool_defs() -> Vec<ToolDef> {
     ]
 }
 
+/// What catalog_read can read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum CatalogReadAction {
+    List,
+    Get,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CatalogReadParams {
     /// What to read: list or get.
-    pub action: String,
+    pub action: CatalogReadAction,
     /// Item display ID (get).
     #[serde(default)]
     pub display_id: Option<u64>,
@@ -130,8 +143,28 @@ fn check_id(name: &'static str, value: u64) -> Result<u64, Error> {
 
 async fn catalog_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result<Value, Error> {
     let params: CatalogReadParams = parse_args("catalog_read", args, ctx.secrets)?;
-    match params.action.as_str() {
-        "list" => {
+    let set = [
+        ("display_id", params.display_id.is_some()),
+        ("category_id", params.category_id.is_some()),
+        ("workspace_id", params.workspace_id.is_some()),
+        ("page", params.page.is_some()),
+        ("per_page", params.per_page.is_some()),
+    ];
+    let allowed: &[&str] = match params.action {
+        CatalogReadAction::List => &["category_id", "workspace_id", "page", "per_page"],
+        CatalogReadAction::Get => &["display_id"],
+    };
+    check_argument_relevance(
+        &set,
+        allowed,
+        if params.action == CatalogReadAction::List {
+            "list"
+        } else {
+            "get"
+        },
+    )?;
+    match params.action {
+        CatalogReadAction::List => {
             let (page, per_page) = validate_page_params(params.page, params.per_page)?;
             let mut query: Vec<(String, String)> = vec![
                 ("page".to_owned(), page.to_string()),
@@ -144,18 +177,33 @@ async fn catalog_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
             if let Some(workspace) = params.workspace_id.or(ctx.workspace) {
                 query.push(("workspace_id".to_owned(), workspace.to_string()));
             }
-            let (value, _rate_limit) = ctx
+            let (value, rate_limit, link_next) = ctx
                 .client
                 .get_json(&["service_catalog", "items"], &query, "service items")
                 .await?;
-            Ok(value)
+            let items = value
+                .get("service_items")
+                .and_then(Value::as_array)
+                .map(|items| items.len())
+                .ok_or(Error::Schema {
+                    detail: "the service items response did not carry a service_items array"
+                        .to_owned(),
+                })?;
+            let mut out = value;
+            if let Some(object) = out.as_object_mut() {
+                object.insert(
+                    "pagination".to_owned(),
+                    pagination(page, per_page, items, None, Some(link_next)),
+                );
+            }
+            Ok(with_rate_limit(out, rate_limit))
         }
-        "get" => {
+        CatalogReadAction::Get => {
             let display_id = params
                 .display_id
                 .ok_or(Error::MissingParameter { name: "display_id" })?;
             check_id("display_id", display_id)?;
-            let (value, _rate_limit) = ctx
+            let (value, rate_limit, _link_next) = ctx
                 .client
                 .get_json(
                     &["service_catalog", "items", &display_id.to_string()],
@@ -163,11 +211,7 @@ async fn catalog_read(ctx: &ToolContext<'_>, args: Option<JsonObject>) -> Result
                     "service item",
                 )
                 .await?;
-            Ok(value)
+            Ok(with_rate_limit(value, rate_limit))
         }
-        other => Err(Error::InvalidParameter {
-            name: "action",
-            reason: format!("{other:?} is not one of list, get"),
-        }),
     }
 }
