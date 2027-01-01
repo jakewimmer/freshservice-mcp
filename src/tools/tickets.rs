@@ -300,12 +300,15 @@ pub fn prepare_filter_query(raw: &str) -> Result<String, Error> {
                 .to_owned(),
         });
     }
-    if unwrapped.len() > 512 {
+    // The documented limit counts characters, not bytes: a multibyte
+    // expression of at most 512 characters is accepted even though its
+    // UTF-8 encoding is longer.
+    if unwrapped.chars().count() > 512 {
         return Err(Error::InvalidParameter {
             name: "query",
             reason: format!(
                 "the filter expression is {} characters; the documented maximum is 512",
-                unwrapped.len()
+                unwrapped.chars().count()
             ),
         });
     }
@@ -1005,6 +1008,11 @@ mod tests {
         assert!(prepare_filter_query(&long).is_err());
         let exactly = "a".repeat(512);
         assert!(prepare_filter_query(&exactly).is_ok());
+        // The documented limit counts characters, not bytes.
+        let multibyte_512 = "é".repeat(512);
+        assert!(prepare_filter_query(&multibyte_512).is_ok());
+        let multibyte_513 = "é".repeat(513);
+        assert!(prepare_filter_query(&multibyte_513).is_err());
     }
 
     #[test]

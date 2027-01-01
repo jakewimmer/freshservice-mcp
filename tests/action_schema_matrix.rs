@@ -189,6 +189,16 @@ async fn irrelevant_arguments_are_rejected_without_dispatch() {
             json!({"action": "get", "requester_id": 1, "include_agents": true}),
             "include_agents",
         ),
+        (
+            "agent_read",
+            json!({"action": "get", "agent_id": 1, "state": "fulltime"}),
+            "state",
+        ),
+        (
+            "ticket_task_read",
+            json!({"action": "list", "ticket_id": 1, "task_id": 2}),
+            "task_id",
+        ),
     ] {
         let error = harness
             .call_tool(name, arguments)

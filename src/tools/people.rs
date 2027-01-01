@@ -219,12 +219,15 @@ pub(crate) fn prepare_native_query(raw: &str) -> Result<String, Error> {
                 .to_owned(),
         });
     }
-    if unwrapped.len() > 512 {
+    // The documented limit counts characters, not bytes: a multibyte
+    // expression of at most 512 characters is accepted even though its
+    // UTF-8 encoding is longer.
+    if unwrapped.chars().count() > 512 {
         return Err(Error::InvalidParameter {
             name: "query",
             reason: format!(
                 "the query expression is {} characters; the documented maximum is 512",
-                unwrapped.len()
+                unwrapped.chars().count()
             ),
         });
     }
@@ -516,5 +519,8 @@ mod tests {
         assert!(prepare_native_query("").is_err());
         assert!(prepare_native_query("a:\"b\"").is_err());
         assert!(prepare_native_query(&"a".repeat(513)).is_err());
+        // The documented limit counts characters, not bytes.
+        assert!(prepare_native_query(&"é".repeat(512)).is_ok());
+        assert!(prepare_native_query(&"é".repeat(513)).is_err());
     }
 }
