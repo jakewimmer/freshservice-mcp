@@ -6,6 +6,8 @@ mod common;
 
 use std::time::{Duration, Instant};
 
+use tokio::net::TcpStream;
+
 use common::{
     generate_ca, generate_chain, generate_leaf_with_ca, spawn_stalling_tls_peer,
     spawn_tls_handshake_stalling_peer, spawn_tls_peer,
@@ -130,8 +132,46 @@ async fn portal_total_deadline_covers_response_header_stall_without_replay() {
         elapsed < Duration::from_secs(10),
         "no retry or reconnect after the deadline: {elapsed:?}"
     );
+    peer.stop_and_drain().await;
     assert_eq!(peer.connections(), 1, "exactly one accepted connection");
     assert_eq!(peer.requests().len(), 1, "exactly one request; no replay");
+    task.abort();
+}
+
+#[tokio::test]
+async fn response_header_stall_fixture_records_a_second_connection() {
+    let (ca, ca_params, ca_key) = generate_ca();
+    let (leaf_key, leaf_cert) = generate_leaf_with_ca(&ca_params, &ca_key, PORTAL_HOST);
+    let (peer, task) = spawn_stalling_tls_peer(leaf_key, leaf_cert).await;
+    let peer_addr = peer.addr;
+    let ca_der = ca.to_vec();
+    let discovery = tokio::spawn(async move {
+        resolve_custom_portal_pinned(PORTAL_HOST, &[peer_addr], Some(&ca_der)).await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while peer.requests().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first request must reach the response-header stall");
+    let _second_connection = TcpStream::connect(peer.addr)
+        .await
+        .expect("the second loopback connection reaches the stalled peer");
+
+    peer.stop_and_drain().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while peer.connections() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the fixture must record the deliberately opened second connection");
+    // The counter increments on every accept; disabling second-connection
+    // recording would leave it at 1 and this condition wait would time out.
+    assert_eq!(peer.connections(), 2);
+    discovery.abort();
+    let _ = discovery.await;
     task.abort();
 }
 
@@ -153,6 +193,7 @@ async fn portal_total_deadline_covers_tls_handshake_stall_without_replay() {
         elapsed < Duration::from_secs(10),
         "no retry or reconnect after the deadline: {elapsed:?}"
     );
+    peer.stop_and_drain().await;
     assert_eq!(peer.connections(), 1, "exactly one accepted connection");
     assert!(peer.requests().is_empty(), "TLS handshake never completed");
     task.abort();

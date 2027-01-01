@@ -9,6 +9,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -534,12 +535,44 @@ pub struct TlsPeer {
     recorded: Arc<Mutex<Vec<TlsRequest>>>,
     errors: Arc<Mutex<Vec<String>>>,
     connection_count: Arc<AtomicUsize>,
+    stop_and_drain: Option<StopAndDrain>,
+}
+
+struct StopAndDrain {
+    stop: Mutex<Option<oneshot::Sender<()>>>,
+    completion: Mutex<Option<oneshot::Receiver<Result<(), String>>>>,
 }
 
 impl TlsPeer {
     /// Every request the peer has observed so far.
     pub fn requests(&self) -> Vec<TlsRequest> {
         self.recorded.lock().expect("record lock").clone()
+    }
+
+    /// Signal the stall listener to drain pending sockets and await its acknowledgment.
+    pub async fn stop_and_drain(&self) {
+        let stop_and_drain = self
+            .stop_and_drain
+            .as_ref()
+            .expect("stop-and-drain is available only for stalling peers");
+        let stop = stop_and_drain
+            .stop
+            .lock()
+            .expect("stop lock")
+            .take()
+            .expect("stop-and-drain may be requested only once");
+        let _ = stop.send(());
+        let receiver = stop_and_drain
+            .completion
+            .lock()
+            .expect("completion lock")
+            .take()
+            .expect("stop-and-drain may be acknowledged only once");
+        tokio::time::timeout(Duration::from_secs(2), receiver)
+            .await
+            .expect("stall peer did not acknowledge its socket drain within 2s")
+            .expect("stall peer dropped the drain acknowledgment")
+            .unwrap_or_else(|error| panic!("stall peer failed to drain pending sockets: {error}"));
     }
 
     /// Number of accepted TCP connections, including handshakes still in progress.
@@ -703,6 +736,24 @@ pub async fn spawn_tls_peer_with_hold(
     script: Vec<u8>,
     hold: Duration,
 ) -> (TlsPeer, tokio::task::JoinHandle<()>) {
+    spawn_tls_peer_with_hold_controlled(_ca_der, leaf_key_der, leaf_cert_der, script, hold, None)
+        .await
+}
+
+struct StallChannels {
+    stop_receiver: oneshot::Receiver<()>,
+    acknowledged: oneshot::Sender<Result<(), String>>,
+    handle: StopAndDrain,
+}
+
+async fn spawn_tls_peer_with_hold_controlled(
+    _ca_der: &TlsCertificateDer<'static>,
+    leaf_key_der: Vec<u8>,
+    leaf_cert_der: TlsCertificateDer<'static>,
+    script: Vec<u8>,
+    hold: Duration,
+    stall: Option<StallChannels>,
+) -> (TlsPeer, tokio::task::JoinHandle<()>) {
     #[allow(deprecated)] // rustls ServerConfig::builder is the simple default-provider path
     let listener = AsyncTcpListener::bind("127.0.0.1:0")
         .await
@@ -722,12 +773,40 @@ pub async fn spawn_tls_peer_with_hold(
     let shared = Arc::clone(&recorded);
     let shared_errors = Arc::clone(&errors);
     let shared_connections = Arc::clone(&connection_count);
+    let (mut stop_receiver, mut acknowledged, stop_handle) = match stall {
+        Some(stall) => (
+            Some(stall.stop_receiver),
+            Some(stall.acknowledged),
+            Some(stall.handle),
+        ),
+        None => (None, None, None),
+    };
     let handle = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         let mut accepted_count = 0;
         let mut accepting = true;
-        while accepting || !connections.is_empty() {
+        loop {
+            if !accepting && connections.is_empty() {
+                break;
+            }
             tokio::select! {
+                _ = async {
+                    if let Some(stop) = &mut stop_receiver {
+                        let _ = stop.await;
+                    }
+                }, if stop_receiver.is_some() => {
+                    stop_receiver.take().expect("stall stop receiver");
+                    let acknowledged = acknowledged
+                        .take()
+                        .expect("stall acknowledgment sender");
+                    drain_stalling_listener(
+                        listener,
+                        Arc::clone(&shared_connections),
+                        connections,
+                        acknowledged,
+                    ).await;
+                    return;
+                }
                 accepted = listener.accept(), if accepting => {
                     match accepted {
                         Ok((stream, _)) => {
@@ -769,9 +848,37 @@ pub async fn spawn_tls_peer_with_hold(
             recorded,
             errors,
             connection_count,
+            stop_and_drain: stop_handle,
         },
         handle,
     )
+}
+
+async fn drain_stalling_listener<T: Send + 'static>(
+    listener: AsyncTcpListener,
+    connection_count: Arc<AtomicUsize>,
+    mut connections: tokio::task::JoinSet<T>,
+    acknowledged: oneshot::Sender<Result<(), String>>,
+) {
+    let drain_result = match listener.into_std() {
+        Ok(listener) => match listener.set_nonblocking(true) {
+            Ok(()) => loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        connection_count.fetch_add(1, Ordering::SeqCst);
+                        drop(stream);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break Ok(()),
+                    Err(error) => break Err(format!("accept failed while draining: {error}")),
+                }
+            },
+            Err(error) => Err(format!("failed to set listener nonblocking: {error}")),
+        },
+        Err(error) => Err(format!("failed to convert listener for drain: {error}")),
+    };
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
+    let _ = acknowledged.send(drain_result);
 }
 
 /// Start a TLS peer that records the request and then stalls: it writes
@@ -780,12 +887,23 @@ pub async fn spawn_stalling_tls_peer(
     leaf_key_der: Vec<u8>,
     leaf_cert_der: TlsCertificateDer<'static>,
 ) -> (TlsPeer, tokio::task::JoinHandle<()>) {
-    spawn_tls_peer_with_hold(
+    let (stop_sender, stop_receiver) = oneshot::channel();
+    let (acknowledged, completion) = oneshot::channel();
+    let handle = StopAndDrain {
+        stop: Mutex::new(Some(stop_sender)),
+        completion: Mutex::new(Some(completion)),
+    };
+    spawn_tls_peer_with_hold_controlled(
         &TlsCertificateDer::from(vec![]),
         leaf_key_der,
         leaf_cert_der,
         Vec::new(),
         Duration::from_secs(60),
+        Some(StallChannels {
+            stop_receiver,
+            acknowledged,
+            handle,
+        }),
     )
     .await
 }
@@ -801,26 +919,45 @@ pub async fn spawn_tls_handshake_stalling_peer() -> (TlsPeer, tokio::task::JoinH
     let connection_count = Arc::new(AtomicUsize::new(0));
     let accepted = Arc::clone(&connection_count);
     let shared_errors = Arc::clone(&errors);
+    let (stop_sender, mut stop_receiver) = oneshot::channel();
+    let (acknowledged, completion) = oneshot::channel();
+    let stop_handle = StopAndDrain {
+        stop: Mutex::new(Some(stop_sender)),
+        completion: Mutex::new(Some(completion)),
+    };
     let handle = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
-        for _ in 0..8 {
-            let (stream, _) = match listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    shared_errors
-                        .lock()
-                        .expect("error lock")
-                        .push(format!("accept failed: {error}"));
-                    break;
+        loop {
+            tokio::select! {
+                _ = &mut stop_receiver => {
+                    drain_stalling_listener(
+                        listener,
+                        Arc::clone(&accepted),
+                        connections,
+                        acknowledged,
+                    ).await;
+                    return;
                 }
-            };
-            accepted.fetch_add(1, Ordering::SeqCst);
-            connections.spawn(async move {
-                let _stream = stream;
-                std::future::pending::<()>().await;
-            });
+                accepted_connection = listener.accept() => {
+                    match accepted_connection {
+                        Ok((stream, _)) => {
+                            accepted.fetch_add(1, Ordering::SeqCst);
+                            connections.spawn(async move {
+                                let _stream = stream;
+                                std::future::pending::<()>().await;
+                            });
+                        }
+                        Err(error) => {
+                            shared_errors
+                                .lock()
+                                .expect("error lock")
+                                .push(format!("accept failed: {error}"));
+                            return;
+                        }
+                    }
+                }
+            }
         }
-        while connections.join_next().await.is_some() {}
     });
     (
         TlsPeer {
@@ -828,6 +965,7 @@ pub async fn spawn_tls_handshake_stalling_peer() -> (TlsPeer, tokio::task::JoinH
             recorded,
             errors,
             connection_count,
+            stop_and_drain: Some(stop_handle),
         },
         handle,
     )
