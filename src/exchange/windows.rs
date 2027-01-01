@@ -124,13 +124,6 @@ fn wide_name(name: &str) -> Vec<u16> {
     name.encode_utf16().collect()
 }
 
-/// Encode a filesystem path as a NUL-terminated UTF-16 buffer for
-/// wide-character APIs.
-fn wide_path(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt as _;
-    path.as_os_str().encode_wide().chain([0]).collect()
-}
-
 /// The last Win32 error as an io::Error; must be captured immediately
 /// after the failing call.
 fn win32_error() -> std::io::Error {
