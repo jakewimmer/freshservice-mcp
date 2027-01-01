@@ -147,18 +147,20 @@ async fn storage_redirects_are_refused() {
         Some(&ca_der),
     )
     .await;
-    let error = outcome.unwrap_or_else(|error| {
-        panic!(
-            "a redirect must be refused (expected UnexpectedRedirect(302)); got {error}; peer errors: {:?}",
+    let error = match outcome {
+        Err(error) => error,
+        Ok(bytes) => panic!(
+            "a redirect must be refused, but the fetch succeeded with {} bytes; peer errors: {:?}",
+            bytes.len(),
             peer.errors()
-        )
-    });
+        ),
+    };
     assert!(
         matches!(
             error,
             freshservice_mcp::error::Error::UnexpectedRedirect { status: 302 }
         ),
-        "expected UnexpectedRedirect(302), got {error}"
+        "expected UnexpectedRedirect(302), got {error:?}"
     );
-    let _peer_task_abort = _peer_task.abort();
+    _peer_task.abort();
 }
