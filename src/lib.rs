@@ -14,6 +14,7 @@ pub mod identifiers;
 pub mod limits;
 pub mod logging;
 pub mod origin;
+pub mod portal_discovery;
 pub mod result_budget;
 pub mod server;
 pub mod tools;

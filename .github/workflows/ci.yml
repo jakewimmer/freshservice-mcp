@@ -1,7 +1,8 @@
 name: CI
 
-# Every push and pull request: the full local gate on Linux plus release
-# builds on Windows and Apple Silicon so all three ship targets keep compiling.
+# Every push and pull request: the full local gate on Linux, the full test
+# suite natively on Windows, and release builds on Windows and Apple Silicon
+# so all three ship targets keep compiling and their tests keep passing.
 
 on:
   push:
@@ -38,6 +39,26 @@ jobs:
         run: cargo test --locked
       - name: Release build
         run: cargo build --release --locked
+
+  windows-tests:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      # Non-FIPS aws-lc-sys builds use its documented prebuilt NASM objects
+      # when no NASM assembler is installed on the runner.
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          toolchain: "1.100.1"
+      - name: Tests (native)
+        shell: pwsh
+        run: cargo test --locked
+        # Exchange confinement, subprocess stdio capture, and the discovery
+        # deadline all run natively here; no platform silently skips tests.
 
   windows-build:
     runs-on: windows-2025

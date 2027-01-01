@@ -77,10 +77,12 @@ impl std::fmt::Debug for Exchange {
 }
 
 impl Exchange {
-    /// Open the exchange directory from configuration: the operator-selected
-    /// directory if configured, otherwise a private temp root.
-    pub fn open(config: &crate::config::Config) -> Result<Self, Error> {
-        match config.attachment_dir() {
+    /// Open the exchange directory from validated local settings: the
+    /// operator-selected directory if configured, otherwise a private temp
+    /// root. Deliberately independent of the tenant configuration so startup
+    /// can fail fast before any discovery network use.
+    pub fn open(attachment_dir: Option<&std::path::Path>) -> Result<Self, Error> {
+        match attachment_dir {
             Some(dir) => Self::open_operator(dir),
             None => Self::open_private(),
         }

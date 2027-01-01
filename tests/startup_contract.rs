@@ -99,11 +99,15 @@ async fn empty_category_member_fails_before_protocol() {
 }
 
 #[tokio::test]
-async fn foreign_domain_fails_before_protocol() {
+async fn invalid_domain_syntax_fails_before_protocol() {
+    // A syntactically invalid tenant value fails classification with no
+    // network use. A foreign but well-formed host would be a custom portal
+    // whose tenant is discovered at startup, so syntax failures are asserted
+    // here instead.
     assert_failed_startup(FailedStartup {
         args: vec!["--categories", "tickets"],
         env: vec![
-            ("FRESHSERVICE_DOMAIN", "evil.test"),
+            ("FRESHSERVICE_DOMAIN", "my company.freshservice.com"),
             ("FRESHSERVICE_API_KEY", SYNTHETIC_KEY),
         ],
         expect_exit: 2,
@@ -323,4 +327,73 @@ async fn frame_reader_rejects_malformed_server_output() {
     // Self-check of the harness boundary: malformed server stdout fed to the
     // frame reader is rejected, never silently tolerated.
     common::parse_frame("this is not a frame\n", 0);
+}
+
+// -- discovery integration (AC.2 startup_discovery_bypass) ---------------------
+
+use freshservice_mcp::config::{LocalSettings, resolve_config_with};
+use freshservice_mcp::error::Error;
+
+fn settings_for(domain: &str) -> LocalSettings {
+    LocalSettings::from_sources(
+        Some(domain),
+        Some(SYNTHETIC_KEY),
+        Some("tickets"),
+        None,
+        None,
+        None,
+    )
+    .expect("local settings validate")
+}
+
+#[tokio::test]
+async fn canonical_tenant_finalizes_without_any_discovery() {
+    for domain in [
+        "synthetic-tenant.freshservice.com",
+        "https://Synthetic-Tenant.Freshservice.COM/support/login",
+    ] {
+        let config = resolve_config_with(settings_for(domain), |host| async move {
+            panic!("discovery must not run for a canonical tenant; asked for {host}");
+        })
+        .await
+        .expect("canonical tenant finalizes offline");
+        assert_eq!(config.domain(), "synthetic-tenant.freshservice.com");
+        assert_eq!(
+            config.origin().as_str(),
+            "https://synthetic-tenant.freshservice.com/"
+        );
+    }
+}
+
+#[tokio::test]
+async fn custom_portal_discovers_exactly_once_and_finalizes() {
+    let settings = settings_for("portal.example.test");
+    let mut calls = 0;
+    let config = resolve_config_with(settings, |_host| {
+        calls += 1;
+        async { Ok("discovered-tenant.freshservice.com".to_owned()) }
+    })
+    .await
+    .expect("discovered tenant finalizes");
+    assert_eq!(config.domain(), "discovered-tenant.freshservice.com");
+    assert_eq!(
+        config.origin().as_str(),
+        "https://discovered-tenant.freshservice.com/"
+    );
+    assert_eq!(calls, 1, "discovery runs exactly once");
+}
+
+#[tokio::test]
+async fn discovery_failure_is_a_configuration_error() {
+    let settings = settings_for("portal.example.test");
+    let result = resolve_config_with(settings, |_host| async {
+        Err(Error::DestinationNotAllowed {
+            reason: "no redirect".to_owned(),
+        })
+    })
+    .await;
+    assert!(
+        matches!(result, Err(Error::DestinationNotAllowed { .. })),
+        "{result:?}"
+    );
 }

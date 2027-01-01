@@ -13,7 +13,7 @@ use reqwest::Url;
 
 use crate::error::Error;
 use crate::limits::{DEFAULT_RESPONSE_BUDGET, MAX_RESPONSE_BUDGET, MIN_RESPONSE_BUDGET};
-use crate::origin;
+use crate::origin::{self, ParsedDomain};
 
 pub const ENV_DOMAIN: &str = "FRESHSERVICE_DOMAIN";
 pub const ENV_API_KEY: &str = "FRESHSERVICE_API_KEY";
@@ -144,12 +144,27 @@ pub struct Config {
     response_budget: usize,
 }
 
-impl Config {
-    /// Build configuration from already-loaded sources.
+/// Everything validated synchronously at startup, before any network use.
+///
+/// The tenant value is classified here; a custom portal hostname is only
+/// resolved to its canonical tenant later, by startup discovery.
+pub struct LocalSettings {
+    /// The classified tenant value: canonical (origin already known) or a
+    /// custom portal (discovery required).
+    pub tenant: ParsedDomain,
+    pub api_key: String,
+    pub categories: Vec<Category>,
+    pub workspace_id: Option<u32>,
+    pub attachment_dir: Option<PathBuf>,
+    pub response_budget: usize,
+}
+
+impl LocalSettings {
+    /// Build validated local settings from already-loaded sources.
     ///
     /// `domain` and `api_key` come from the launching process environment.
     /// The remaining values come from CLI flags: `categories_raw` is required,
-    /// the others are optional.
+    /// the others are optional. No network use happens here.
     #[allow(clippy::too_many_arguments)]
     pub fn from_sources(
         domain: Option<&str>,
@@ -160,7 +175,7 @@ impl Config {
         response_budget_raw: Option<&str>,
     ) -> Result<Self, Error> {
         let domain = non_empty_env(domain, ENV_DOMAIN)?;
-        let (domain, origin_url) = origin::tenant_origin(&domain)?;
+        let tenant = origin::classify(&domain)?;
         let api_key = non_empty_env(api_key, ENV_API_KEY)?;
         validate_api_key(&api_key)?;
         let categories = match categories_raw.map(str::trim) {
@@ -194,13 +209,68 @@ impl Config {
         };
         let response_budget = validate_response_budget(response_budget_raw)?;
         Ok(Self {
-            domain,
-            origin: origin_url,
+            tenant,
             api_key,
             categories,
             workspace_id,
             attachment_dir,
             response_budget,
+        })
+    }
+}
+
+impl Config {
+    /// Build configuration from already-loaded sources.
+    ///
+    /// Synchronous canonical construction: only canonical
+    /// `<tenant>.freshservice.com` values finalize here. A custom portal
+    /// hostname needs startup discovery and is rejected with guidance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_sources(
+        domain: Option<&str>,
+        api_key: Option<&str>,
+        categories_raw: Option<&str>,
+        workspace_raw: Option<&str>,
+        attachment_dir_raw: Option<&str>,
+        response_budget_raw: Option<&str>,
+    ) -> Result<Self, Error> {
+        let settings = LocalSettings::from_sources(
+            domain,
+            api_key,
+            categories_raw,
+            workspace_raw,
+            attachment_dir_raw,
+            response_budget_raw,
+        )?;
+        // Classify first: the host string is owned before settings moves.
+        let tenant_host = match &settings.tenant {
+            ParsedDomain::Canonical { host } => Ok(host.clone()),
+            ParsedDomain::Custom { host } => Err(host.clone()),
+        };
+        match tenant_host {
+            Ok(host) => Self::finalize(settings, &host),
+            Err(host) => Err(Error::InvalidDomain {
+                reason: format!(
+                    "the domain {host:?} is a custom portal whose tenant is discovered at \
+                     startup; set FRESHSERVICE_DOMAIN to the canonical \
+                     <tenant>.freshservice.com hostname"
+                ),
+            }),
+        }
+    }
+
+    /// Finalize configuration from validated local settings plus a resolved
+    /// canonical tenant hostname.
+    pub fn finalize(settings: LocalSettings, tenant_host: &str) -> Result<Self, Error> {
+        let (domain, origin) = origin::tenant_origin(tenant_host)?;
+        Ok(Self {
+            domain,
+            origin,
+            api_key: settings.api_key,
+            categories: settings.categories,
+            workspace_id: settings.workspace_id,
+            attachment_dir: settings.attachment_dir,
+            response_budget: settings.response_budget,
         })
     }
 
@@ -237,6 +307,42 @@ impl Config {
     pub fn tool_count(&self) -> usize {
         self.categories.iter().map(|c| c.tool_count()).sum()
     }
+}
+
+/// Resolve final configuration from validated local settings.
+///
+/// A canonical tenant finalizes with no network use. A custom portal runs
+/// portal discovery exactly once; any failure surfaces as a configuration
+/// error with guidance to configure the canonical tenant hostname.
+pub async fn resolve_config(settings: LocalSettings) -> Result<Config, Error> {
+    let tenant = match &settings.tenant {
+        ParsedDomain::Canonical { host } => host.clone(),
+        ParsedDomain::Custom { host } => {
+            crate::portal_discovery::resolve_custom_portal(host).await?
+        }
+    };
+    Config::finalize(settings, &tenant)
+}
+
+/// Resolve final configuration with an injected discovery step.
+///
+/// Intended for tests that must prove canonical tenants never discover and
+/// custom portals discover exactly once. The production entry point never
+/// supplies the hook.
+#[doc(hidden)]
+pub async fn resolve_config_with<F, Fut>(
+    settings: LocalSettings,
+    discover: F,
+) -> Result<Config, Error>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<String, Error>>,
+{
+    let tenant = match &settings.tenant {
+        ParsedDomain::Canonical { host } => host.clone(),
+        ParsedDomain::Custom { host } => discover(host.clone()).await?,
+    };
+    Config::finalize(settings, &tenant)
 }
 
 impl fmt::Debug for Config {

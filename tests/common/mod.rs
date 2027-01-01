@@ -408,7 +408,7 @@ pub async fn spawn_tool_harness(
     storage_override: Option<(std::net::SocketAddr, Vec<u8>)>,
 ) -> ToolHarness {
     let (client_transport, server_transport) = tokio::io::duplex(64 * 1024);
-    let exchange = Exchange::open(config).expect("exchange opens");
+    let exchange = Exchange::open(config.attachment_dir()).expect("exchange opens");
     let tenant = TenantClient::new_for_testing(
         api_base,
         "synthetic-key",
@@ -490,8 +490,11 @@ use tokio_rustls::TlsAcceptor;
 /// A request recorded by the controlled TLS peer.
 #[derive(Debug, Clone)]
 pub struct TlsRequest {
+    pub method: String,
     pub path: String,
+    pub host_header: Option<String>,
     pub authorization_present: bool,
+    pub cookie_present: bool,
 }
 
 /// A controlled TLS peer presenting the given certificate. The peer accepts
@@ -565,6 +568,26 @@ pub async fn spawn_tls_peer(
     leaf_cert_der: TlsCertificateDer<'static>,
     script: Vec<u8>,
 ) -> (TlsPeer, tokio::task::JoinHandle<()>) {
+    spawn_tls_peer_with_hold(
+        _ca_der,
+        leaf_key_der,
+        leaf_cert_der,
+        script,
+        Duration::from_millis(100),
+    )
+    .await
+}
+
+/// Start a TLS peer that records the request, writes the scripted bytes, and
+/// then holds the connection open for `hold` before dropping it. A hold
+/// longer than the client deadline models a stalled peer mid-response.
+pub async fn spawn_tls_peer_with_hold(
+    _ca_der: &TlsCertificateDer<'static>,
+    leaf_key_der: Vec<u8>,
+    leaf_cert_der: TlsCertificateDer<'static>,
+    script: Vec<u8>,
+    hold: Duration,
+) -> (TlsPeer, tokio::task::JoinHandle<()>) {
     #[allow(deprecated)] // rustls ServerConfig::builder is the simple default-provider path
     let listener = AsyncTcpListener::bind("127.0.0.1:0")
         .await
@@ -611,25 +634,56 @@ pub async fn spawn_tls_peer(
             let text = String::from_utf8_lossy(&head).into_owned();
             let mut lines = text.split("\r\n");
             let request_line = lines.next().unwrap_or_default();
-            let path = request_line
-                .split(' ')
-                .nth(1)
-                .unwrap_or_default()
-                .to_owned();
-            let authorization_present =
-                lines.any(|line| line.to_ascii_lowercase().starts_with("authorization:"));
+            let mut parts = request_line.split(' ');
+            let method = parts.next().unwrap_or_default().to_owned();
+            let path = parts.next().unwrap_or_default().to_owned();
+            let mut host_header = None;
+            let mut authorization_present = false;
+            let mut cookie_present = false;
+            for line in lines {
+                let Some((name, value)) = line.split_once(':') else {
+                    continue;
+                };
+                let name = name.trim().to_ascii_lowercase();
+                let value = value.trim();
+                match name.as_str() {
+                    "host" => host_header = Some(value.to_owned()),
+                    "authorization" => authorization_present = true,
+                    "cookie" => cookie_present = true,
+                    _ => {}
+                }
+            }
             shared.lock().expect("record lock").push(TlsRequest {
+                method,
                 path,
+                host_header,
                 authorization_present,
+                cookie_present,
             });
             if tls.write_all(&script).await.is_err() {
                 return;
             }
             let _ = tls.flush().await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(hold).await;
         }
     });
     (TlsPeer { addr, recorded }, handle)
+}
+
+/// Start a TLS peer that records the request and then stalls: it writes
+/// nothing and holds the connection open, modeling a dead or hung upstream.
+pub async fn spawn_stalling_tls_peer(
+    leaf_key_der: Vec<u8>,
+    leaf_cert_der: TlsCertificateDer<'static>,
+) -> (TlsPeer, tokio::task::JoinHandle<()>) {
+    spawn_tls_peer_with_hold(
+        &TlsCertificateDer::from(vec![]),
+        leaf_key_der,
+        leaf_cert_der,
+        Vec::new(),
+        Duration::from_secs(60),
+    )
+    .await
 }
 
 /// Generate a fresh self-signed CA usable for paired leaf-signing tests.

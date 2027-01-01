@@ -5,7 +5,7 @@
 //! startup fails before any protocol or network activity.
 
 use clap::Parser;
-use freshservice_mcp::config::{self, Config};
+use freshservice_mcp::config::{self, LocalSettings};
 
 /// MCP server for agents operating a Freshservice v2 tenant.
 #[derive(Parser)]
@@ -35,9 +35,9 @@ struct Cli {
     max_response_bytes: Option<String>,
 }
 
-fn load_config() -> Result<Config, freshservice_mcp::error::Error> {
+fn load_settings() -> Result<LocalSettings, freshservice_mcp::error::Error> {
     let cli = Cli::parse();
-    Config::from_sources(
+    config::LocalSettings::from_sources(
         std::env::var(config::ENV_DOMAIN).ok().as_deref(),
         std::env::var(config::ENV_API_KEY).ok().as_deref(),
         Some(&cli.categories),
@@ -48,8 +48,8 @@ fn load_config() -> Result<Config, freshservice_mcp::error::Error> {
 }
 
 fn main() {
-    let config = match load_config() {
-        Ok(config) => config,
+    let settings = match load_settings() {
+        Ok(settings) => settings,
         Err(error) => {
             // The error message names the problem, never credential values.
             eprintln!("configuration error: {error}");
@@ -67,13 +67,29 @@ fn main() {
         });
 
     let exit_code = runtime.block_on(async move {
-        // The exchange directory opens before serving: a bad
-        // --attachment-dir fails startup like any other invalid input.
-        let exchange = match freshservice_mcp::exchange::Exchange::open(&config) {
-            Ok(exchange) => exchange,
+        // The exchange directory opens from validated local settings before
+        // any discovery network use: a bad --attachment-dir fails first and
+        // offline.
+        let exchange =
+            match freshservice_mcp::exchange::Exchange::open(settings.attachment_dir.as_deref()) {
+                Ok(exchange) => exchange,
+                Err(error) => {
+                    eprintln!("failed to open the exchange directory: {error}");
+                    return 1;
+                }
+            };
+        // A canonical tenant finalizes with no network use at all; a custom
+        // portal runs discovery exactly once. Failure exits before any
+        // protocol output with guidance to configure the canonical hostname.
+        let config = match config::resolve_config(settings).await {
+            Ok(config) => config,
             Err(error) => {
-                eprintln!("failed to open the exchange directory: {error}");
-                return 1;
+                eprintln!("configuration error: {error}");
+                eprintln!(
+                    "set FRESHSERVICE_DOMAIN to the canonical <tenant>.freshservice.com \
+                     hostname if the portal cannot be confirmed"
+                );
+                return 2;
             }
         };
         let client = match freshservice_mcp::http::TenantClient::new(&config) {

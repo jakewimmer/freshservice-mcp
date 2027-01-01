@@ -43,7 +43,8 @@ async fn spawn_duplex_server() -> (
 ) {
     let (client_transport, server_transport) = tokio::io::duplex(64 * 1024);
     let config = test_config();
-    let exchange = Exchange::open(&config).unwrap_or_else(|e| panic!("exchange must open: {e}"));
+    let exchange = Exchange::open(config.attachment_dir())
+        .unwrap_or_else(|e| panic!("exchange must open: {e}"));
     let api_base: reqwest::Url = "http://127.0.0.1:1/api/v2".parse().unwrap();
     let client = in_process_client(api_base);
     let server = FreshserviceServer::new(client, exchange, &config);

@@ -879,7 +879,8 @@ async fn processed_but_disconnected_is_unknown_not_success() {
         None,
     )
     .expect("config");
-    let exchange = freshservice_mcp::exchange::Exchange::open(&config).expect("exchange");
+    let exchange =
+        freshservice_mcp::exchange::Exchange::open(config.attachment_dir()).expect("exchange");
     let tenant = freshservice_mcp::http::TenantClient::new_for_testing(
         api_base,
         "synthetic-key",
@@ -940,7 +941,8 @@ async fn oversized_mutation_result_never_becomes_retryable_error() {
         Some("16384"),
     )
     .expect("minimum budget config");
-    let exchange = freshservice_mcp::exchange::Exchange::open(&config).expect("exchange");
+    let exchange =
+        freshservice_mcp::exchange::Exchange::open(config.attachment_dir()).expect("exchange");
     let tenant = freshservice_mcp::http::TenantClient::new_for_testing(
         base,
         "synthetic-key",
@@ -997,7 +999,8 @@ async fn batch_first_write_processed_then_disconnected_yields_unknown_and_not_at
         None,
     )
     .expect("config");
-    let exchange = freshservice_mcp::exchange::Exchange::open(&config).expect("exchange");
+    let exchange =
+        freshservice_mcp::exchange::Exchange::open(config.attachment_dir()).expect("exchange");
     let tenant = freshservice_mcp::http::TenantClient::new_for_testing(
         api_base,
         "synthetic-key",

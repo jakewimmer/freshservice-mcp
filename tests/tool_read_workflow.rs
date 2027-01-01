@@ -30,7 +30,7 @@ struct Harness {
 
 async fn spawn(harness_config: Config, api_base: reqwest::Url) -> Harness {
     let (client_transport, server_transport) = tokio::io::duplex(64 * 1024);
-    let exchange = Exchange::open(&harness_config).expect("exchange opens");
+    let exchange = Exchange::open(harness_config.attachment_dir()).expect("exchange opens");
     let tenant =
         TenantClient::new_for_testing(api_base, "synthetic-key", TEST_DEADLINE, JSON_BODY_LIMIT)
             .expect("client builds");
