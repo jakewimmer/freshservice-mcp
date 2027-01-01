@@ -261,7 +261,10 @@ fn spill_receipts_surface_nested_pagination_context() {
         "tickets": (0..40).map(|i| json!({"id": i, "subject": "synthetic subject".repeat(6)})).collect::<Vec<_>>(),
         "pagination": {"page": 3, "per_page": 40, "more_pages": true},
     });
-    let finalized = finalize_read(value, 1024, &exchange).expect("spills");
+    // The heavy value far exceeds 4096 bytes, so it spills, while the
+    // bounded receipt (including a long Windows temp path in saved_to)
+    // still fits that budget on every platform.
+    let finalized = finalize_read(value, 4096, &exchange).expect("spills");
     let freshservice_mcp::result_budget::Finalized::Spilled(result) = finalized else {
         panic!("expected spill");
     };
